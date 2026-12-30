@@ -37,6 +37,7 @@ const SmartConditionSchema = z
     ),
     value: z.string().optional(),
     flags: z.string().optional(),
+    reading: z.enum(['access']).optional(),
   })
   .refine(
     (c) => {
@@ -49,6 +50,9 @@ const SmartConditionSchema = z
 export const SmartRuleSchema = z.object({
   name: z.string().optional(),
   tool: z.string().min(1, 'Smart rule tool must not be empty'),
+  // Scope to an MCP server label (glob), or keep off one (node9Firewall#390).
+  server: z.string().min(1).optional(),
+  notServer: z.string().min(1).optional(),
   conditions: z.array(SmartConditionSchema).min(1, 'Smart rule must have at least one condition'),
   conditionMode: z.enum(['all', 'any']).optional(),
   verdict: z.enum(['allow', 'review', 'block'], {
@@ -77,7 +81,8 @@ export const ConfigFileSchema = z
     version: z.string().optional(),
     settings: z
       .object({
-        mode: z.enum(['standard', 'strict', 'audit', 'observe']).optional(),
+        // The protection level (levels.ts in the engine); `observe` is Audit's older name.
+        mode: z.enum(['observe', 'audit', 'soft', 'standard', 'strict', 'block-all']).optional(),
         autoStartDaemon: z.boolean().optional(),
         // enableUndo / policy.snapshot: removed with the undo feature. The
         // schema strips undeclared keys silently (plain zod object — no
@@ -109,6 +114,12 @@ export const ConfigFileSchema = z
         // ships to the dashboard as audit; admins force routing via managed
         // reviewChannel, which outranks the local --ask flag).
         reviewChannel: z.enum(['ask', 'approver']).optional(),
+        // What a hook does when node9 itself fails on a call (node9Firewall#383):
+        // 'allow' (default) lets the call run, 'block' stops it. Read raw by
+        // hook-error.ts, not through the loaded config: the loader may be what
+        // failed. The workspace and NODE9_ON_HOOK_ERROR can also ask for 'block';
+        // nothing can turn a 'block' back into 'allow'.
+        onHookError: z.enum(['allow', 'block']).optional(),
         // When true, agents may call WEAKENING node9 MCP tools (shield_disable,
         // approver_set). Default (unset/false): those tools refuse over MCP — a human
         // must run them from the CLI. node9's threat model is the agent itself.
@@ -116,6 +127,9 @@ export const ConfigFileSchema = z
         // Auto-wire reconciler (P3 2.6): auto-wrap new ungoverned MCP servers vs
         // nudge-only (default), and the scan cadence in minutes.
         mcpAutoWrap: z.boolean().optional(),
+        // node9-proxy#522 phase 4: add node9 to a newly installed agent (the
+        // daemon runs `agents add`) vs only telling the user (default).
+        agentAutoWire: z.boolean().optional(),
         mcpReconcileIntervalMinutes: z.number().positive().optional(),
         mcpStaleAfterDays: z.number().min(0).optional(),
         cloudSyncIntervalHours: z.number().positive().optional(),
@@ -139,7 +153,15 @@ export const ConfigFileSchema = z
         sandboxPaths: z.array(z.string()).optional(),
         dangerousWords: z.array(noNewlines).optional(),
         ignoredTools: z.array(z.string()).optional(),
-        toolInspection: z.record(z.string(), z.string()).optional(),
+        toolInspection: z
+          .record(
+            z.string(),
+            z.union([
+              z.string(),
+              z.object({ kind: z.literal('shell'), field: z.string().min(1) }).strict(),
+            ])
+          )
+          .optional(),
         smartRules: z.array(SmartRuleSchema).optional(),
         dlp: z
           .object({
@@ -181,6 +203,13 @@ export const ConfigFileSchema = z
             windowSeconds: z.number().min(10).optional(),
           })
           .optional(),
+        // behavior.cost-budget (node9Firewall#427): the ceilings, in USD.
+        costBudget: z
+          .object({
+            sessionUSD: z.number().min(0).optional(),
+            dayUSD: z.number().min(0).optional(),
+          })
+          .optional(),
         injectionScan: z
           .object({
             enabled: z.boolean().optional(),
@@ -188,6 +217,35 @@ export const ConfigFileSchema = z
             allow: z.array(z.string()).optional(),
           })
           .optional(),
+        packageCheck: z
+          .object({
+            enabled: z.boolean().optional(),
+            onMalicious: z.enum(['block', 'review']).optional(),
+            // 2.27.0 shape, still accepted: false = newPackage and installScript off.
+            registrySignals: z.boolean().optional(),
+            newPackage: z.enum(['review', 'off']).optional(),
+            installScript: z.enum(['review', 'off']).optional(),
+            lookalike: z.enum(['review', 'off']).optional(),
+            establishedAge: z.enum(['review', 'off']).optional(),
+            maxAgeHours: z.number().min(0).optional(),
+            onlineFallback: z.boolean().optional(),
+            allow: z.array(z.string()).optional(),
+            internal: z.array(z.string()).optional(),
+          })
+          .optional(),
+        untrustedContent: z
+          .object({
+            enabled: z.boolean().optional(),
+            spotlight: z.boolean().optional(),
+            afterExposure: z.enum(['ask-once', 'ask-every-time', 'log-only']).optional(),
+            memoryWrites: z.enum(['carried', 'always']).optional(),
+            orgDomains: z.array(z.string()).optional(),
+            roles: z
+              .record(z.string(), z.record(z.string(), z.enum(['source', 'action', 'read'])))
+              .optional(),
+          })
+          .optional(),
+        mcpDefinitions: z.object({ mode: z.enum(['off', 'log', 'block']).optional() }).optional(),
         skillPinning: z
           .object({
             enabled: z.boolean().optional(),

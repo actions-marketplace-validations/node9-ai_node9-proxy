@@ -33,21 +33,74 @@ const SOURCES = [
   // 2026-08-20 matcher change through with no version bump.
   'packages/policy-engine/src/rules/index.ts',
   'packages/policy-engine/src/shell/index.ts',
+  // Every detector reads the AST through plain-tree.ts (fw#410): its field
+  // table decides which children and scalars exist. Dropping `Hdoc` there
+  // would silently blind the heredoc detectors with this gate still green.
+  'packages/policy-engine/src/shell/plain-tree.ts',
+  // The credential jail reads indirect names and a script on a shell's stdin
+  // through the structural walk (node9Firewall#300): a change there changes
+  // jail verdicts in a history scan.
+  'packages/policy-engine/src/shell/file-access.ts',
+  // The jail's inline-code and dotenv readings (node9Firewall#440, #443).
+  'packages/policy-engine/src/shell/inline-code.ts',
+  'packages/policy-engine/src/shell/dotenv-cli.ts',
+  // `docker compose config` (node9Firewall#583).
+  'packages/policy-engine/src/shell/compose-config.ts',
+  // The slash trim the walk, the jail, git and compose readings share.
+  'packages/policy-engine/src/shell/slashes.ts',
+  // A file written and run in one command, read as the pipe it amounts to.
+  'packages/policy-engine/src/shell/write-then-run.ts',
+  // Which word a shell runs: the jail and the regex readings both ask it.
+  'packages/policy-engine/src/shell/shell-program.ts',
+  'packages/policy-engine/src/shell/stdin-script.ts',
+  'packages/policy-engine/src/shell/tool-input.ts',
   // canonical.ts:297 runs scanArgs (dlp/index.ts) over tool args and ships the
   // result as a 'dlp' extractor finding, so DLP_PATTERNS changes alter output
   // and must trip this gate too.
   'packages/policy-engine/src/dlp/index.ts',
+  // scanArgs drops a match that dlp/placeholder.ts calls a placeholder
+  // (node9Firewall#301): a change there changes what the extractor reports.
+  'packages/policy-engine/src/dlp/placeholder.ts',
   // canonical.ts:478 runs analyzePipeChain (policy/pipe-chain.ts), whose
   // SOURCE_COMMANDS and SENSITIVE_PATTERNS decide the `risk` that ships in the
   // scan output. Proven absent 2026-09-10: appending a line to that file left
   // this check green, the same silent-drift class the header warns about.
   'packages/policy-engine/src/policy/pipe-chain.ts',
+  'packages/policy-engine/src/files/paths.ts',
   // canonical.ts runs matchCanaryArgs (dlp/canary.ts) over tool args; the
   // fixtures and spec beside it stay OUT (the hash must not depend on tests).
   'packages/policy-engine/src/dlp/canary.ts',
   'packages/policy-engine/src/scan/pii.ts',
   'packages/policy-engine/src/scan/checksums.ts',
   'packages/policy-engine/src/scan/destructive-regex.ts',
+  // canonical.ts runs analyzeGit (node9Firewall#413 part 1) and the gate's
+  // file checks for file tools (files/file-checks.ts, #413 review finding 5).
+  // The checks' values come from the catalog and the levels, the content
+  // rule of files.agent-instructions from dlp/instruction-write.ts and the
+  // injection signals it reads, and the finding severity from severity/.
+  'packages/policy-engine/src/shell/git.ts',
+  'packages/policy-engine/src/files/file-checks.ts',
+  'packages/policy-engine/src/files/protected-access.ts',
+  'packages/policy-engine/src/files/git-hooks.ts',
+  'packages/policy-engine/src/files/agent-files.ts',
+  'packages/policy-engine/src/files/written-texts.ts',
+  'packages/policy-engine/src/files/patch.ts',
+  'packages/policy-engine/src/dlp/instruction-write.ts',
+  'packages/policy-engine/src/dlp/injection.ts',
+  'packages/policy-engine/src/dlp/normalize.ts',
+  'packages/policy-engine/src/catalog.ts',
+  'packages/policy-engine/src/levels.ts',
+  'packages/policy-engine/src/severity/index.ts',
+  // canonical.ts runs analyzeOutbound (node9Firewall#415): the reverse-shell
+  // and environment-sent-out findings.
+  'packages/policy-engine/src/shell/outbound.ts',
+  // The line a command runs on another machine (`ssh HOST CMD`): the text
+  // rules, git, SQL, chmod and the home-delete readers all ask it.
+  'packages/policy-engine/src/shell/remote-command.ts',
+  // It reads the script a command wrote to a file before handing it to a
+  // remote shell (`cat > job.sh <<EOF ... ; ssh HOST bash < job.sh`).
+  'packages/policy-engine/src/shell/text-writes.ts',
+  'packages/policy-engine/src/shell/derived-writes.ts',
 ];
 
 const VERSION_FILE = path.join(ROOT, 'packages/policy-engine/src/scan/canonical.ts');

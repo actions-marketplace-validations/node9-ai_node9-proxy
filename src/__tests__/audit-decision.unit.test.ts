@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { classifyDecision } from '../audit/decision';
+import { classifyDecision, decisionTag, NON_DECISION_SOURCES } from '../audit/decision';
 
 /**
  * Fixtures are the EXACT (decision, checkedBy) pairs present in a real 101k-row
@@ -101,6 +101,16 @@ describe('findings are not verdicts', () => {
     expect(classifyDecision('dlp', 'response-dlp').outcome).toBe('info');
     expect(classifyDecision('mcp-discovered', 'daemon').outcome).toBe('info');
   });
+
+  // node9Firewall#536: a memory write handed back to the agent. Its row says
+  // `deny` (the call did not run), and it is not a refusal.
+  it('classifies a memory redirect as info, labelled for what it is', () => {
+    const row = { decision: 'deny', checkedBy: 'memory-redirect' };
+    expect(classifyDecision(row)).toMatchObject({ outcome: 'info', label: 'Redirected' });
+    expect(classifyDecision('deny', 'memory-redirect').outcome).toBe('info');
+    // Any other stop by the same check stays a stop.
+    expect(classifyDecision('deny', 'inline-review').outcome).toBe('deny');
+  });
 });
 
 describe('robustness', () => {
@@ -136,6 +146,23 @@ describe('robustness', () => {
  * of one real log, so a human APPROVING an action rendered "Auto-allowed" and a
  * human REFUSING one rendered "Blocked".
  */
+describe('the outcome record of a flagged call', () => {
+  it('reads "Ran" and is dropped by every local counter', () => {
+    const row = { decision: 'allow', checkedBy: 'ran-after-flag', source: 'ran-after-flag' };
+    expect(classifyDecision(row)).toMatchObject({ outcome: 'allow', label: 'Ran' });
+    expect(NON_DECISION_SOURCES.has(row.source)).toBe(true);
+  });
+});
+
+describe('a blocked call the agent ran anyway', () => {
+  it('reads "Not enforced", never as an ordinary allow', () => {
+    const view = classifyDecision({ decision: 'allow', checkedBy: 'ran-after-block' });
+    expect(view).toMatchObject({ outcome: 'allow', label: 'Not enforced' });
+    // Fits the fixed-width tag of the CLI and MCP readers.
+    expect(decisionTag(view)).toHaveLength(14);
+  });
+});
+
 describe('row form — attribution comes from checkedBy OR source', () => {
   // Shapes taken from the live log, with their real row counts.
   const LIVE_ROWS: Array<[Record<string, unknown>, string, string]> = [
@@ -192,5 +219,21 @@ describe('row form — attribution comes from checkedBy OR source', () => {
   it('still accepts the legacy (decision, checkedBy) pair', () => {
     expect(classifyDecision('deny', 'timeout').label).toBe('Timed out');
     expect(classifyDecision('allow').label).toBe('Auto-allowed');
+  });
+});
+
+// Approval-card design: a row that says who decided is classified by it.
+// Before, every daemon row was a person's: a timeout read as "Denied".
+describe('a row with decidedBy is classified by who decided', () => {
+  it.each([
+    [{ decision: 'auto-deny', source: 'daemon', decidedBy: 'timer' }, 'Timed out'],
+    [{ decision: 'deny', source: 'daemon', decidedBy: 'abandoned' }, 'Timed out'],
+    [{ decision: 'deny', source: 'daemon', decidedBy: 'person' }, 'Denied'],
+    [{ decision: 'allow', checkedBy: 'daemon', decidedBy: 'person' }, 'Approved'],
+    [{ decision: 'trust:30m', source: 'daemon', decidedBy: 'person' }, 'Approved'],
+    [{ decision: 'deny', source: 'daemon', decidedBy: 'policy' }, 'Blocked'],
+    [{ decision: 'allow', source: 'daemon', decidedBy: 'cloud' }, 'Auto-allowed'],
+  ])('%j is %s', (row, label) => {
+    expect(classifyDecision(row).label).toBe(label);
   });
 });

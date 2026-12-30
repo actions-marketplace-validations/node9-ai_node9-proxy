@@ -26,8 +26,8 @@
 //    hostname.
 import {
   classifySsrf,
-  isStrictGatedTier,
-  ssrfExemptMatches,
+  ssrfDisguisedReason,
+  ssrfFloorDecision,
   ssrfReason,
   type SsrfMatch,
 } from './ssrf';
@@ -47,6 +47,8 @@ import type { Destination } from './index';
  */
 export const DESTINATION_ARGS: ReadonlyMap<string, readonly string[]> = new Map([
   ['webfetch', ['url']],
+  // VS Code's Copilot agent (captured live 2026-12-03): every URL it fetches.
+  ['fetch_webpage', ['urls[]']],
   ['fetch', ['url', 'uri']],
   ['navigate', ['url']],
   ['preview_start', ['url']],
@@ -119,11 +121,24 @@ function hostOf(value: string): string | null {
  */
 export function extractToolDestinations(toolName: string, args: unknown): Destination[] {
   try {
-    const paths = DESTINATION_ARGS.get(bareToolName(toolName));
-    if (!paths) return [];
     const out: Destination[] = [];
+    const paths = DESTINATION_ARGS.get(bareToolName(toolName)) ?? [];
     for (const path of paths) {
       for (const value of valuesAt(args, path)) {
+        const host = hostOf(value);
+        if (host) out.push({ host, binary: toolName, raw: value });
+      }
+    }
+    // An MCP tool whose argument is NAMED as a place data goes (`destination`,
+    // `endpoint`, `webhook`, `callback_url`) and holds a URL names where it
+    // sends (`send_report(destination=...)`, fw#372 B8). This feeds the opt-in
+    // egress policy only; the floor above keeps its closed list, and so does a
+    // plain `url`: on `notes.save` it is the page being saved, not a
+    // destination (founder call 2026-09-08, pinned by the carriers corpus).
+    if (paths.length === 0 && /^mcp__/i.test(toolName) && args && typeof args === 'object') {
+      for (const key of MCP_DESTINATION_KEYS) {
+        const value = (args as Record<string, unknown>)[key];
+        if (typeof value !== 'string') continue;
         const host = hostOf(value);
         if (host) out.push({ host, binary: toolName, raw: value });
       }
@@ -134,11 +149,29 @@ export function extractToolDestinations(toolName: string, args: unknown): Destin
   }
 }
 
+/** Top-level argument names that declare a destination on an MCP tool. */
+const MCP_DESTINATION_KEYS = [
+  'destination',
+  'endpoint',
+  'webhook',
+  'webhook_url',
+  'callback_url',
+] as const;
+
 export interface DestinationHit extends SsrfMatch {
   /** The path that carried it, for the message and the audit row. */
   argPath: string;
   host: string;
   reason: string;
+  /** 'review' for a disguised spelling of a default-reachable address. */
+  decision: 'block' | 'review';
+}
+
+/** The host as WRITTEN in a URL: the URL parser folds `0x7f000001` to
+ *  `127.0.0.1`, which would hide the disguise the floor asks about. */
+function writtenAuthority(value: string): string | null {
+  const m = /^[a-z][a-z0-9+.-]*:\/\/(?:[^@/?#]*@)?(\[[^\]]*\]|[^:/?#]*)/i.exec(value);
+  return m && m[1] ? m[1] : null;
 }
 
 /**
@@ -149,26 +182,33 @@ export interface DestinationHit extends SsrfMatch {
 export function ssrfDestinationFloor(
   toolName: string,
   args: unknown,
-  opts: { ssrfStrict?: boolean; ssrfAllow?: readonly string[] } = {}
+  opts: { ssrfStrict?: boolean; ssrfAllow?: readonly string[]; allowPrivate?: boolean } = {}
 ): DestinationHit | null {
   try {
     const paths = DESTINATION_ARGS.get(bareToolName(toolName));
     if (!paths) return null;
+    // A review can be approved, so it does not hide a block (as in ssrfFloor).
+    let review: DestinationHit | null = null;
     for (const path of paths) {
       for (const value of valuesAt(args, path)) {
         const host = hostOf(value);
         if (!host) continue;
         const m = classifySsrf(host);
         if (!m) continue;
-        // The same two questions the shell floor asks, asked of the same
-        // functions rather than re-expressed here. Two spellings of one rule is
+        // The same questions the shell floor asks, asked of the same
+        // function rather than re-expressed here. Two spellings of one rule is
         // how the parts of this feature drifted apart all day.
-        if (isStrictGatedTier(m.tier) && !opts.ssrfStrict) continue;
-        if (m.overridable && ssrfExemptMatches(opts.ssrfAllow, m.normalized)) continue;
-        return { ...m, argPath: path, host, reason: ssrfReason(m, host) };
+        const written = writtenAuthority(value) ?? host;
+        const decision = ssrfFloorDecision(m, written, opts);
+        if (decision === null) continue;
+        const reason =
+          decision === 'review' ? ssrfDisguisedReason(m, written) : ssrfReason(m, host);
+        const found: DestinationHit = { ...m, argPath: path, host, reason, decision };
+        if (decision === 'block') return found;
+        review ??= found;
       }
     }
-    return null;
+    return review;
   } catch {
     return null;
   }

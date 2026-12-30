@@ -127,6 +127,18 @@ describe('canonicalToolName', () => {
     expect(canonicalToolName('terminal')).toBe('Bash');
   });
 
+  it('maps a Monitor call that runs a command → Bash', () => {
+    expect(canonicalToolName('Monitor', { command: 'tail -f x.log', timeout_ms: 1000 })).toBe(
+      'Bash'
+    );
+  });
+
+  it('keeps Monitor without a string command (its WebSocket form, or no input)', () => {
+    expect(canonicalToolName('Monitor', { url: 'ws://localhost:1/x' })).toBe('Monitor');
+    expect(canonicalToolName('Monitor', { command: ['tail', '-f'] })).toBe('Monitor');
+    expect(canonicalToolName('Monitor')).toBe('Monitor');
+  });
+
   it('maps write_file → Write', () => {
     expect(canonicalToolName('write_file')).toBe('Write');
   });
@@ -229,6 +241,48 @@ describe('canonicalToolInput', () => {
   });
 });
 
+describe('VS Code Copilot agent (captured live 2026-12-03)', () => {
+  it('names its terminal and create tools in Claude vocabulary', () => {
+    expect(canonicalToolName('run_in_terminal')).toBe('Bash');
+    expect(canonicalToolName('create_file')).toBe('Write');
+    expect(canonicalToolName('Read')).toBe('Read');
+    expect(canonicalToolName('apply_patch')).toBe('apply_patch');
+    expect(canonicalToolName('mcp__x__create_file')).toBe('mcp__x__create_file');
+  });
+
+  it('adds file_path beside filePath for its file tools, and keeps filePath', () => {
+    expect(canonicalToolInput('Read', { filePath: '/w/.env', startLine: 1, endLine: 30 })).toEqual({
+      filePath: '/w/.env',
+      file_path: '/w/.env',
+      startLine: 1,
+      endLine: 30,
+    });
+    expect(canonicalToolInput('create_file', { filePath: '/w/n.txt', content: 'x' })).toEqual({
+      filePath: '/w/n.txt',
+      file_path: '/w/n.txt',
+      content: 'x',
+    });
+  });
+
+  it('its single-file edit tools are edits of the file filePath names', () => {
+    expect(canonicalToolName('replace_string_in_file')).toBe('Edit');
+    expect(canonicalToolName('insert_edit_into_file')).toBe('Edit');
+    for (const tool of ['Edit', 'Write', 'replace_string_in_file', 'insert_edit_into_file']) {
+      expect(
+        canonicalToolInput(tool, { filePath: '/h/.bashrc', oldString: 'a', newString: 'b' }),
+        tool
+      ).toMatchObject({ file_path: '/h/.bashrc' });
+    }
+  });
+
+  it('never overwrites a file_path the payload already has, nor touches other tools', () => {
+    const both = { filePath: '/a', file_path: '/b' };
+    expect(canonicalToolInput('Read', both)).toBe(both);
+    const other = { filePath: '/a' };
+    expect(canonicalToolInput('mcp__x__read', other)).toBe(other);
+  });
+});
+
 describe('agentLabelFromFlag', () => {
   it('maps antigravity (any case) and agy alias to Antigravity', () => {
     expect(agentLabelFromFlag('antigravity')).toBe('Antigravity');
@@ -242,6 +296,11 @@ describe('agentLabelFromFlag', () => {
     // attribution signal.
     expect(agentLabelFromFlag('copilot')).toBe('GitHub Copilot');
     expect(agentLabelFromFlag('Copilot')).toBe('GitHub Copilot');
+  });
+
+  it('maps codex: its SessionStart payload carries no turn_id fingerprint', () => {
+    expect(agentLabelFromFlag('codex')).toBe('Codex');
+    expect(agentLabelFromFlag('Codex')).toBe('Codex');
   });
 
   it('ignores unknown or non-string values (falls back to fingerprinting)', () => {

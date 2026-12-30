@@ -14,7 +14,8 @@
  *   1. verbatim  — the captured payload as-is → must be ALLOWED (exit 0, no output)
  *   2. cred-read — the SAME envelope with only the command/path swapped to a
  *      credential read (or a secret injected into args) → must be BLOCKED with
- *      that agent's exact live-verified output contract (see sendBlock in check.ts).
+ *      that agent's block output contract (see sendBlock in check.ts; Codex reads
+ *      the reason from stderr on exit 2, node9Firewall#473).
  *
  * Agents with no real capture available (Copilot, Antigravity, Hermes) are
  * deliberately visible as todo rows — DO NOT hand-write their fixtures. Capture
@@ -29,8 +30,9 @@ import path from 'path';
 const CLI = path.resolve(__dirname, '../../dist/cli.js');
 const FIXTURES = path.resolve(__dirname, 'fixtures/gate-inputs');
 
-// Composed at runtime so node9's own DLP never flags this source file.
-const FAKE_GH_TOKEN = 'ghp_' + 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789';
+// A checksum-valid canary (see helpers/github-token.ts): the GitHub pattern
+// validates the CRC32 suffix, so a shape-only string would no longer fire.
+import { FAKE_GH_TOKEN } from './helpers/github-token';
 
 interface MatrixRow {
   fixture: string; // fixtures/gate-inputs/<fixture>.json
@@ -161,17 +163,25 @@ describe.each(MATRIX)('gate contract: $fixture', ({ fixture, agent, toBlocked })
     toBlocked(payload);
     const r = runGate(payload);
 
-    // Claude / Gemini / Codex share the live-verified block contract:
-    // stdout JSON {decision:'block', hookSpecificOutput.permissionDecision:'deny'}
-    // + exit 2 (see sendBlock in check.ts — Antigravity/Copilot differ, but we
-    // have no real captures for those yet; see todos below).
     expect(r.status, `expected a BLOCK exit.\nstdout: ${r.stdout}\nstderr: ${r.stderr}`).toBe(2);
-    const body = JSON.parse(r.stdout) as {
-      decision: string;
-      hookSpecificOutput: { permissionDecision?: string };
-    };
-    expect(body.decision).toBe('block');
-    expect(body.hookSpecificOutput.permissionDecision).toBe('deny');
+    if (agent === 'Codex') {
+      // Codex reads a block on exit 2 from stderr only and ignores stdout; an
+      // empty stderr makes it mark the hook failed and run the tool
+      // (node9Firewall#473, openai/codex rust-v0.154.0 pre_tool_use.rs).
+      expect(r.stdout).toBe('');
+      expect(r.stderr.trim()).not.toBe('');
+    } else {
+      // Claude / Gemini: stdout JSON {decision:'block',
+      // hookSpecificOutput.permissionDecision:'deny'} + exit 2 (see sendBlock
+      // in check.ts; Antigravity/Copilot differ, but we have no real captures
+      // for those yet; see todos below).
+      const body = JSON.parse(r.stdout) as {
+        decision: string;
+        hookSpecificOutput: { permissionDecision?: string };
+      };
+      expect(body.decision).toBe('block');
+      expect(body.hookSpecificOutput.permissionDecision).toBe('deny');
+    }
 
     // Attribution: the audit row must identify the agent from payload shape alone.
     expect(lastAuditRow().agent).toBe(agent);

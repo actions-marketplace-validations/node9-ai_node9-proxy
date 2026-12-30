@@ -13,7 +13,15 @@ import {
   installDaemonService,
   uninstallDaemonService,
 } from '../../daemon/index';
-const VALID_ACTIONS = 'start | stop | restart | status | install | uninstall';
+import {
+  ensureAutostartHealthy,
+  restartDaemonService,
+  setLoginServiceOptOut,
+} from '../../daemon/service';
+import { getConfig } from '../../config';
+import { describeRefresh, runDaemonRefresh } from '../../daemon/refresh';
+import { restartThroughLaunchd } from '../../daemon/restart';
+const VALID_ACTIONS = 'start | stop | restart | refresh | status | install | uninstall';
 
 export function registerDaemonCommand(program: Command): void {
   program
@@ -36,6 +44,7 @@ export function registerDaemonCommand(program: Command): void {
             console.error(chalk.red(`✗ ${result.reason}`));
             process.exit(1);
           }
+          setLoginServiceOptOut(false);
           if (result.alreadyInstalled) {
             console.log(chalk.green(`✓ Daemon service reinstalled (${result.platform})`));
           } else {
@@ -52,8 +61,13 @@ export function registerDaemonCommand(program: Command): void {
             console.error(chalk.red(`✗ ${result.reason}`));
             process.exit(1);
           }
+          // Remembered, so the daemon does not install it again (fw#572).
+          setLoginServiceOptOut(true);
           console.log(chalk.green(`✓ Daemon service removed (${result.platform})`));
           console.log(chalk.gray('  The daemon will no longer start automatically on login.'));
+          console.log(
+            chalk.gray('  node9 will not reinstall it. To turn it back on: node9 daemon install')
+          );
           console.log(chalk.gray('  To stop the running daemon: node9 daemon stop'));
           process.exit(0);
         }
@@ -63,13 +77,51 @@ export function registerDaemonCommand(program: Command): void {
 
         // ── restart ───────────────────────────────────────────────────────────
         if (cmd === 'restart') {
-          stopDaemon();
+          const launchd = await restartThroughLaunchd(stopDaemon);
+          if (launchd === 'service') {
+            console.log(chalk.green('✓ Daemon restarted by the background service'));
+            console.log(chalk.gray('   Confirm with: node9 status'));
+            process.exit(0);
+          }
+          if (launchd === 'failed') {
+            console.error(
+              chalk.red('✗ launchd did not restart the daemon. Run: node9 daemon install')
+            );
+            process.exit(1);
+          }
+          if (launchd === 'not-loaded') stopDaemon();
           // Task #18: wait for the port to actually free (bounded ~3s), not a
           // fixed 500ms — else the fresh daemon can hit EADDRINUSE on the dying
           // holder, adopt it, exit… and the holder then dies: zero daemons.
           for (let i = 0; i < 15; i++) {
             if (!(await isDaemonReachable(300))) break;
             await new Promise((r) => setTimeout(r, 200));
+          }
+          // An installed service owns the daemon (fw#409): re-enable it if it
+          // was disabled, and restart through it, so the new process survives
+          // a reboot and is the one the service manager supervises.
+          if (launchd === 'not-loaded') {
+            ensureAutostartHealthy(getConfig().settings.autoStartDaemon !== false);
+          }
+          if (launchd === 'not-loaded' && restartDaemonService()) {
+            // systemctl returns 0 for a unit whose ExecStart then fails (a node
+            // path that moved): confirm the daemon answers before saying so,
+            // and fall back to the plain spawn when it does not (fw#409 review).
+            let up = false;
+            for (let i = 0; i < 25 && !up; i++) {
+              up = await isDaemonReachable(300);
+              if (!up) await new Promise((r) => setTimeout(r, 200));
+            }
+            if (up) {
+              console.log(chalk.green('✓ Daemon restarted by the background service'));
+              console.log(chalk.gray('   Confirm with: node9 status'));
+              process.exit(0);
+            }
+            console.error(
+              chalk.yellow(
+                '⚠ The background service did not bring the daemon up; starting it directly'
+              )
+            );
           }
           // Same spawner contract as --background: capture the child's stderr, mark
           // the attempt, and ALWAYS attach an 'error' listener (an 'error' event with
@@ -101,6 +153,17 @@ export function registerDaemonCommand(program: Command): void {
             process.exit(1);
           }
           process.exit(0);
+        }
+
+        // ── refresh ───────────────────────────────────────────────────────────
+        // Restart only when the running daemon is an older build than this
+        // install. The hook starts this detached after an upgrade; stdout is
+        // discarded there, the result is in daemon-startup.log.
+        if (cmd === 'refresh') {
+          const result = describeRefresh(await runDaemonRefresh());
+          if (result.ok) console.log(chalk.green(`✓ ${result.text}`));
+          else console.error(chalk.red(`✗ ${result.text}`));
+          process.exit(result.ok ? 0 : 1);
         }
 
         // ── status ────────────────────────────────────────────────────────────

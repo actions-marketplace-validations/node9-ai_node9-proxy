@@ -5,15 +5,61 @@ import os from 'os';
 import chalk from 'chalk';
 import { confirm as rawConfirm } from '@inquirer/prompts';
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
-import { mcpUpstreamString } from './mcp-wrap';
+import {
+  mcpUpstreamString,
+  classifyMcp,
+  toGateway,
+  fromGateway,
+  migrateMcpLaunchers,
+  updateMcpServers,
+  type LauncherMigration,
+} from './mcp-wrap';
+import {
+  MCP_WRAP_SUBCOMMAND,
+  LEGACY_MCP_WRAP_SUBCOMMAND,
+  isMcpWrapSubcommand,
+  parseNode9Launch,
+} from './mcp-entry';
+import {
+  shimPath,
+  shimBody,
+  ensureShim,
+  ensureShims,
+  pinsNode,
+  pinnedNode,
+  runsOnNode,
+  resolvesToJsFile,
+  node9Argv,
+  mcpLauncherArgv,
+  toForwardSlashes,
+} from './node9-shim';
+import {
+  SHIM_COMMAND_PATH,
+  isNode9Hook,
+  isStaleHookCommand,
+  node9HookSubcommand,
+} from './hook-command';
+import { isNode9CursorHookCommand } from './cursor-hooks';
+import { readHookErrorPolicy } from './hook-error';
 import { codexTrustInstruction } from './codex-trust';
 import { establishCodexTrust } from './codex-app-server';
 import * as yaml from 'yaml';
 import { seedMcpPinsIfMissing } from './mcp-pin';
-import { recordHookBaseline } from './daemon/hook-baseline';
+import { settleWrap } from './mcp-choice';
+import { recordHookBaseline, clearUnwiredMarks, forgetHookReadds } from './daemon/hook-baseline';
 import { renderOpencodeShim } from './setup-opencode-shim';
 import { renderPiShim } from './setup-pi-shim';
 import { atomicWriteSync } from './utils/atomic-write';
+import {
+  backupBeforeUnattendedWrite,
+  ConfigLeftAloneError,
+  isUnattended,
+  isUnattendedRestore,
+  readConfigToChange,
+  refuseUnparseableInUnattended,
+  UNATTENDED_BACKUP_SUFFIX,
+} from './utils/unattended';
+import { isScriptInstall } from './install-method';
 
 // Non-interactive guard for setup prompts. Under `curl | sh` (no TTY) or when a
 // caller (e.g. `node9 connect`, or an installer one-liner) sets
@@ -26,8 +72,56 @@ export function isNonInteractive(): boolean {
   return process.env.NODE9_NONINTERACTIVE === '1';
 }
 async function confirm(opts: { message: string; default?: boolean }): Promise<boolean> {
+  // The daemon putting lost hooks back: nothing of the user's own is changed.
+  if (isUnattendedRestore()) return false;
   if (isNonInteractive()) return opts.default ?? false;
   return rawConfirm(opts);
+}
+
+// utils/unattended.ts holds the two rules for an agent's config file: a file
+// that could not be read is never replaced (ConfigLeftAloneError, any run), and
+// an unattended run (the daemon adding node9 to an agent by itself) backs a
+// file up before node9 first writes it.
+export { ConfigLeftAloneError, isUnattended, UNATTENDED_BACKUP_SUFFIX };
+
+/**
+ * One setup, for a command the user typed. A config file that could not be
+ * read stops it: one line that names the file, and exit code 1. Returns whether
+ * the setup ran to its end.
+ */
+export async function runSetupCommand(run: () => Promise<void> | void): Promise<boolean> {
+  try {
+    await run();
+    return true;
+  } catch (err) {
+    if (!(err instanceof ConfigLeftAloneError)) throw err;
+    console.error(chalk.red(`\n✗ ${err.message}.`));
+    console.error(chalk.gray('  Fix that file, then run this command again.'));
+    process.exitCode = 1;
+    return false;
+  }
+}
+
+/**
+ * Wire each agent in turn. One whose config file could not be read is skipped
+ * and returned in `leftAlone`; the agents after it are still wired.
+ */
+export async function setupAgents(
+  agents: string[]
+): Promise<{ wired: string[]; leftAlone: string[] }> {
+  const wired: string[] = [];
+  const leftAlone: string[] = [];
+  for (const agent of agents) {
+    try {
+      await setupAgent(agent);
+      wired.push(agent);
+    } catch (err) {
+      if (!(err instanceof ConfigLeftAloneError)) throw err;
+      leftAlone.push(`${agent}: ${err.message}`);
+      console.log(chalk.yellow(`  ⚠️  ${err.message}: ${agent} was not set up.`));
+    }
+  }
+  return { wired, leftAlone };
 }
 
 // Wire one agent by key (the dispatch shared by `init` and `connect`).
@@ -48,6 +142,66 @@ export async function setupAgent(agent: string): Promise<void> {
   // Record node9's intent to govern this agent so the daemon's hook-heal pass can
   // tell "an update wiped a server we govern" (nudge) from "never governed" (ignore).
   recordHookBaseline(agent, Date.now());
+  // Wired now: no longer "removed by the user" or "installed and never wired".
+  clearUnwiredMarks(agent);
+  // A person ran this setup (init, heal): the daemon's count of its own re-adds
+  // of this agent's hooks starts over. An agent that shares its hooks file with
+  // this one keeps its own record until it is set up too; init and heal go over
+  // both.
+  if (!isUnattended()) forgetHookReadds(agent);
+  moveMcpEntriesToLauncher();
+}
+
+/**
+ * Move the node9 MCP entries that are already in agent configs to the
+ * launcher, and say which. Called by every attended setup command (init,
+ * agents add, heal): the entries an older node9 wrote start on the agent's
+ * PATH Node, and under an old one they do not start. Covers every agent, not
+ * only the one being set up: the launcher is one per machine, and a person who
+ * fixes one agent should not have to name the others.
+ */
+export function moveMcpEntriesToLauncher(): LauncherMigration[] {
+  let moved: LauncherMigration[];
+  const failed: string[] = [];
+  try {
+    moved = migrateMcpLaunchers({
+      // Unattended: only to a launcher that is already there, and never a TOML
+      // file, the same limits the daemon's own launcher pass keeps.
+      unattended: isUnattended(),
+      onError: (entry) => failed.push(`${entry.name} (${entry.agentLabel})`),
+    });
+  } catch (err) {
+    // Setup has done its own work by now; this pass must not fail it.
+    const msg = err instanceof Error ? err.message : String(err);
+    console.log(chalk.yellow(`  ⚠️  Could not move MCP entries to the node9 launcher: ${msg}`));
+    return [];
+  }
+  const byAgent = new Map<string, string[]>();
+  for (const m of moved) {
+    byAgent.set(m.agentLabel, [...(byAgent.get(m.agentLabel) ?? []), m.name]);
+  }
+  for (const [label, names] of byAgent) {
+    console.log(
+      chalk.green(
+        `  ✅ ${label}: ${names.length} node9 MCP entr${names.length === 1 ? 'y' : 'ies'}`
+      ) +
+        chalk.gray(
+          ` now start${names.length === 1 ? 's' : ''} on the Node that ran this setup (${names.join(', ')})`
+        )
+    );
+  }
+  if (moved.length > 0) {
+    console.log(chalk.gray('     Restart the agent for the change to take effect.'));
+  }
+  if (failed.length > 0) {
+    console.log(
+      chalk.yellow(
+        `  ⚠️  Could not rewrite ${failed.length} node9 MCP entr${failed.length === 1 ? 'y' : 'ies'}: ${failed.join(', ')}. ` +
+          "They still start on the agent's PATH Node. Check that the config file is writable, then run: node9 heal"
+      )
+    );
+  }
+  return moved;
 }
 
 // Detect installed agents and wire each (non-interactive when the caller sets
@@ -55,10 +209,9 @@ export async function setupAgent(agent: string): Promise<void> {
 export async function setupDetectedAgents(): Promise<string[]> {
   const detected = detectAgents();
   const found = (Object.keys(detected) as Array<keyof typeof detected>).filter((k) => detected[k]);
-  for (const agent of found) {
-    await setupAgent(agent as string);
-  }
-  return found;
+  // An agent whose config file could not be read is said (setupAgents) and
+  // left out of the wired list; the connection itself does not fail on it.
+  return (await setupAgents(found)).wired;
 }
 
 interface McpServer {
@@ -117,25 +270,111 @@ interface GeminiSettings {
   [key: string]: unknown;
 }
 
-/** The MCP server entry node9 injects into agent configs. */
-const NODE9_MCP_SERVER_ENTRY: McpServer = { command: 'node9', args: ['mcp-server'] };
+/**
+ * The MCP server entry node9 injects into agent configs: its own server. It
+ * starts through the launcher (~/.node9/bin/node9), so it runs on the Node
+ * that ran setup. Written as `{ command: 'node9' }` it took `node` from the
+ * agent's PATH, and where that was an old Node the server never came up.
+ */
+function node9SelfEntry(): McpServer {
+  const [command, ...launcherArgs] = mcpLauncherArgv();
+  return { command, args: [...launcherArgs, 'mcp-server'] };
+}
 
-/** Returns true if the mcpServers map already has the node9 MCP server entry. */
-function hasNode9McpServer(servers: Record<string, McpServer>): boolean {
-  const entry = servers['node9'];
-  return (
-    !!entry &&
-    entry.command === 'node9' &&
-    Array.isArray(entry.args) &&
-    entry.args[0] === 'mcp-server'
-  );
+type AnyMcpEntry = { command?: unknown; args?: unknown } | undefined;
+
+/**
+ * The keys under which a servers map holds node9's own MCP server. Any key
+ * and any launch form count: setup must not add a second copy beside an entry
+ * that pins its Node, and teardown must remove the one that is there.
+ */
+function node9SelfKeys(servers: Record<string, AnyMcpEntry>): string[] {
+  return Object.keys(servers).filter((name) => {
+    const server = servers[name];
+    return !!server && parseNode9Launch(server)?.subcommand === 'mcp-server';
+  });
+}
+
+/** Returns true if the servers map already has the node9 MCP server entry. */
+function hasNode9McpServer(servers: Record<string, AnyMcpEntry>): boolean {
+  return node9SelfKeys(servers).length > 0;
 }
 
 /** Removes the node9 MCP server entry from a servers map. Returns true if removed. */
-function removeNode9McpServer(servers: Record<string, McpServer>): boolean {
-  if (!hasNode9McpServer(servers)) return false;
-  delete servers['node9'];
-  return true;
+function removeNode9McpServer(servers: Record<string, AnyMcpEntry>): boolean {
+  const keys = node9SelfKeys(servers);
+  for (const key of keys) delete servers[key];
+  return keys.length > 0;
+}
+
+/**
+ * The servers a setup flow offers to wrap: spawnable, and not started by
+ * node9 in any launch form. classifyMcp is the inventory's own reading, so
+ * setup, `mcp gateway` and the reconciler agree on what is node9's. The
+ * upstream is quoted (mcpUpstreamString): the gateway re-splits it with
+ * tokenize, and a bare join lost the separators of a Windows path and split
+ * an argument that holds a space.
+ */
+function mcpWrapCandidates(
+  servers: Record<string, McpServer>
+): Array<{ name: string; upstream: string }> {
+  return Object.entries(servers)
+    .filter(([, server]) => classifyMcp(server) === 'ungoverned')
+    .map(([name, server]) => ({ name, upstream: mcpUpstreamString(server) }));
+}
+
+/**
+ * Wrap the named servers in place: through the launcher, so they start on the
+ * Node that runs this setup, and with the config key as `--config-name`, so
+ * the gateway reports "redis-prod", not the command-derived "redis". `extra`
+ * is a flow's own fixed keys (VS Code's `type`).
+ */
+function wrapMcpServers(
+  servers: Record<string, McpServer>,
+  names: string[],
+  extra: Partial<McpServer> = {}
+): void {
+  const launcher = mcpLauncherArgv();
+  for (const name of names) {
+    servers[name] = { ...(toGateway(servers[name], name, launcher) as McpServer), ...extra };
+  }
+}
+
+/**
+ * Reverse every node9 wrap in a servers map, in place, in any launch form and
+ * whatever flags sit between the subcommand and `--upstream`. The upstream is
+ * split by tokenize (fromGateway), the inverse of how it was built, so a
+ * quoted argument with a space comes back as one argument. Returns the names
+ * restored and the names that read as wraps but carry no usable upstream:
+ * those are left as they are, and said so.
+ */
+function unwrapMcpServers(
+  servers: Record<string, McpServer>,
+  extra: Partial<McpServer> = {}
+): { unwrapped: string[]; unreadable: string[] } {
+  const unwrapped: string[] = [];
+  const unreadable: string[] = [];
+  for (const [name, server] of Object.entries(servers)) {
+    if (classifyMcp(server) !== 'gatewayed') continue;
+    const original = fromGateway(server) as McpServer | null;
+    if (!original) {
+      unreadable.push(name);
+      continue;
+    }
+    const { args, ...rest } = original;
+    servers[name] = { ...rest, ...extra, ...(args && args.length > 0 ? { args } : {}) };
+    unwrapped.push(name);
+  }
+  return { unwrapped, unreadable };
+}
+
+function printUnreadableWraps(names: string[], file: string): void {
+  if (names.length === 0) return;
+  console.log(
+    chalk.yellow(
+      `  ⚠️  Left as they are in ${file}: ${names.join(', ')} (a node9 wrap with no --upstream to restore)`
+    )
+  );
 }
 
 function printDaemonTip(): void {
@@ -197,7 +436,8 @@ function printInlineAskNotice(): void {
 export function fullPathCommand(
   subcommand: string,
   platform: NodeJS.Platform = process.platform,
-  home: string = os.homedir()
+  home: string = os.homedir(),
+  opts: { pinGlobalBin?: boolean } = {}
 ): string {
   if (process.env.NODE9_TESTING === '1') return `node9 ${subcommand}`;
   const nodeExec = toForwardSlashes(process.execPath); // e.g. C:/Program Files/nodejs/node.exe
@@ -209,10 +449,24 @@ export function fullPathCommand(
   // the path would split it), so fall back to the PATH-resolved name. npm puts
   // its global bin dir on PATH at install time; this is the form verified
   // end-to-end against Codex Desktop on 2026-09-22.
-  if (!cliScript.endsWith('.js')) {
-    return isWindows ? `node9 ${subcommand}` : `"${cliScript}" ${subcommand}`;
+  const isJs = cliScript.endsWith('.js');
+  // A one-line-installer install runs on a private Node that is not on PATH,
+  // so `node` may not exist for the agent. Its launcher, node9.cmd (and an sh
+  // script for Git Bash) in ~/.local/bin, is on PATH and names that Node and
+  // cli.js by absolute path (fw#572).
+  if (isWindows && isScriptInstall(process.argv[1], home, platform)) return `node9 ${subcommand}`;
+  if (isWindows) return isJs ? `node "${cliScript}" ${subcommand}` : `node9 ${subcommand}`;
+  // POSIX global install (npm, bun, npm link): argv[1] is <prefix>/bin/node9, a
+  // link to dist/cli.js that runs through `#!/usr/bin/env node`. That shebang
+  // takes `node` from the AGENT's PATH, and a desktop agent whose PATH starts
+  // with an older system Node crashed every hook on load and ran each tool
+  // call unchecked. When the bin is JavaScript, it goes through the shim like
+  // a .js path, so the hook runs on the Node that runs this setup. A wrapper
+  // that is not JavaScript (pnpm writes a shell script) keeps the bin itself.
+  // Codex passes pinGlobalBin: false (see codexHookCommand).
+  if (!isJs && (opts.pinGlobalBin === false || !pinsNode(nodeExec, cliScript))) {
+    return `"${cliScript}" ${subcommand}`;
   }
-  if (isWindows) return `node "${cliScript}" ${subcommand}`;
   // POSIX: the command in the agent's config points at a shim node9 owns,
   // not at node + cli.js directly. Codex keys hook trust to the command's
   // CONTENT, so a command that embeds process.execPath expires every time nvm
@@ -222,7 +476,8 @@ export function fullPathCommand(
   // its BODY carries the absolute node + cli.js and is rewritten freely.
   // Windows keeps `node "<cli.js>"`: `node` is a PATH lookup there and the
   // cli.js path lives under the npm prefix, so it is already upgrade-stable.
-  ensureHookShim(home, nodeExec, cliScript);
+  // Both shims in one call: the launcher of the MCP entries pins the same Node.
+  ensureShims(home, pinnedNode(nodeExec, cliScript), cliScript);
   // Forward slashes: this string is a POSIX shell command, and it must not
   // depend on the separator the HOST happens to use. path.join on a Windows
   // test runner yields backslashes, which would make the emitted command vary
@@ -231,44 +486,25 @@ export function fullPathCommand(
   return `"${toForwardSlashes(hookShimPath(home))}" ${subcommand}`;
 }
 
-// ── Hook shim ──────────────────────────────────────────────────────────────────
-// ~/.node9/bin/hook — a two-line sh script that execs the real CLI. Exists so
-// the hook command written into agent configs is a constant per machine.
+// ── Shims ─────────────────────────────────────────────────────────────────────
+// ~/.node9/bin/hook and ~/.node9/bin/node9 live in node9-shim.ts with the
+// reasoning. The hook names stay exported from here: callers and tests import
+// them from setup.
+export { pinsNode, pinnedNode };
+export { isNode9Hook, isStaleHookCommand, node9HookSubcommand };
+
 export function hookShimPath(home: string = os.homedir()): string {
-  return path.join(home, '.node9', 'bin', 'hook');
+  return shimPath('hook', home);
 }
 
 export function hookShimBody(nodeExec: string, cliScript: string): string {
-  return (
-    '#!/bin/sh\n' +
-    '# node9 hook shim — written by `node9 init` / `node9 agents add`. Do not edit.\n' +
-    '# Agents call this fixed path; node9 rewrites the line below on upgrade so\n' +
-    '# the hook command they trusted never changes (Codex keys trust to it).\n' +
-    `exec "${nodeExec}" "${cliScript}" "$@"\n`
-  );
+  return shimBody('hook', nodeExec, cliScript);
 }
 
-/**
- * Write the shim when it is missing or its body no longer points at the
- * current node + cli.js. Idempotent and cheap (one read + compare); safe to
- * call from every setup flow. Exported so tests can pin the on-disk result.
- */
+/** Writes the hook shim alone. Setup itself calls ensureShims, which also
+ *  writes the launcher; this stays for callers that pin the hook file. */
 export function ensureHookShim(home: string, nodeExec: string, cliScript: string): boolean {
-  const shim = hookShimPath(home);
-  const body = hookShimBody(nodeExec, cliScript);
-  try {
-    if (fs.readFileSync(shim, 'utf-8') === body) return false;
-  } catch {
-    // missing — fall through and write
-  }
-  fs.mkdirSync(path.dirname(shim), { recursive: true });
-  fs.writeFileSync(shim, body, { mode: 0o755 });
-  fs.chmodSync(shim, 0o755); // writeFileSync's mode is masked by umask and ignored on overwrite
-  return true;
-}
-
-function toForwardSlashes(p: string): string {
-  return p.replace(/\\/g, '/');
+  return ensureShim('hook', home, nodeExec, cliScript);
 }
 
 /**
@@ -282,38 +518,6 @@ export function isNode9StatusLine(command: string | undefined): boolean {
   if (!command) return false;
   const c = String(command).trim();
   return c.includes('node9') && /(^|\s)hud$/.test(c);
-}
-
-/**
- * A previously-installed Node9 hook command can outlive the install that
- * wrote it — `npm uninstall -g node9-ai` deletes the cli.js but leaves the
- * stored command in `~/.claude/settings.json` pointing at a vanished path.
- * Claude Code then crashes every tool call with `node:internal/modules/cjs/loader`.
- *
- * Returns true when the command references at least one absolute path that
- * no longer exists on disk. Bare commands like `node9 check` (no `/`)
- * resolve via $PATH at runtime and are never considered stale here.
- */
-export function isStaleHookCommand(command: string): boolean {
-  if (!command) return false;
-  // Pre-fix hook commands were unquoted (`/path/to/node /path/to/cli.js
-  // check`) so a whitespace split produced clean tokens. The post-fix
-  // form is quoted (`"/path/.../node" "/path/.../cli.js" check`) where
-  // a whitespace-split would chop a single quoted token in two if the
-  // path itself contained a space. Match both forms by walking quoted
-  // and bare runs in one pass.
-  const tokens: string[] = [];
-  const re = /"([^"]*)"|(\S+)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(command)) !== null) tokens.push(m[1] ?? m[2] ?? '');
-  for (const tok of tokens) {
-    // Absolute path on POSIX (`/...`) or Windows (`C:/...` after the
-    // forward-slash normalisation done by fullPathCommand). Other tokens
-    // (subcommand names like `check`, `log`) are skipped.
-    if (!tok.startsWith('/') && !/^[A-Za-z]:\//.test(tok)) continue;
-    if (!fs.existsSync(tok)) return true;
-  }
-  return false;
 }
 
 // A node9 hook command authored by pre-#185 code on Windows always
@@ -363,16 +567,47 @@ export function isChurnProneHookForm(
   return /^"[^"]+" "[^"]*cli\.js" (?:check|log|hud)\b/.test(command.trim());
 }
 
+// The POSIX global form, `"<prefix>/bin/node9" check` (or unquoted), whose bin is
+// JavaScript run through `#!/usr/bin/env node`: the agent's PATH picks the
+// Node. Migrated to the shim, which pins the Node that runs setup. Not for
+// Codex: a rewrite there needs a re-trust, and a failed re-trust would turn a
+// working hook off (needsRewrite's `pathNode` option).
+export function isPathNodeHookForm(
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+  execPath: string = process.execPath
+): boolean {
+  // Under bun this run would write the bin again, and flag it again next time.
+  if (!command || platform === 'win32' || !runsOnNode(execPath)) return false;
+  // Quoted (post-#185) or bare (pre-#185, still on machines that never re-ran setup).
+  const m = /^(?:"([^"]+)"|(\/\S+)) (?:check|log|hud)\b/.exec(command.trim());
+  const bin = m ? (m[1] ?? m[2]) : undefined;
+  if (!bin || bin.endsWith('.js') || SHIM_COMMAND_PATH.test(bin)) return false;
+  return resolvesToJsFile(bin);
+}
+
 export function needsRewrite(
   command: string,
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  opts: { pathNode?: boolean } = {}
 ): boolean {
   return (
     isStaleHookCommand(command) ||
     isLegacyHookFormat(command) ||
     isWindowsQuoteBrokenHook(command, platform) ||
-    isChurnProneHookForm(command, platform)
+    isChurnProneHookForm(command, platform) ||
+    (opts.pathNode !== false && isPathNodeHookForm(command, platform))
   );
+}
+
+/**
+ * The rewrite of a node9 hook command: the current form, keeping what the
+ * user added after the subcommand (`--no-ask`, `--agent x`). `fallback` is
+ * the subcommand when `old` names none node9 knows.
+ */
+export function rewrittenHookCommand(old: string, fallback: string): string {
+  const m = /(?:node9|cli\.js|[/\\]hook)"? ((?:check|log|hud)\b.*)$/.exec(old.trim());
+  return fullPathCommand(m ? m[1] : fallback);
 }
 
 function readJson<T>(filePath: string): T | null {
@@ -381,40 +616,38 @@ function readJson<T>(filePath: string): T | null {
       return JSON.parse(fs.readFileSync(filePath, 'utf-8')) as T;
     }
   } catch {
-    // ignore corrupt files
+    // A corrupt file reads as absent: for a caller that only looks, or removes
+    // node9's own entries (it then writes nothing). A caller that goes on to
+    // write the file uses readJsonToChange.
+    refuseUnparseableInUnattended(filePath, 'JSON');
   }
   return null;
+}
+
+/**
+ * Read a JSON config that this setup is about to change. A file that is there
+ * and is not a config object throws ConfigLeftAloneError: starting from `{}`
+ * would write back a file with node9's entries only.
+ */
+function readJsonToChange<T>(filePath: string): T | null {
+  return readConfigToChange<T>(filePath, 'JSON', (text) => JSON.parse(text));
 }
 
 function writeJson(filePath: string, data: unknown): void {
   const dir = path.dirname(filePath);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  backupBeforeUnattendedWrite(filePath);
   fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + '\n');
 }
 
 // ── MCP wrap vocabulary ───────────────────────────────────────────────────────
 
-// The subcommand that actually accepts `--upstream`. `node9 mcp` is a PARENT
-// command (gateway | ungateway | status | pin) and has no such option, so a
-// wrap written as `node9 mcp --upstream <cmd>` dies on startup with
-// `error: unknown option '--upstream'`. Every agent's wrap carried that form.
-//
-// The damage is worse than lost governance: node9 REPLACES the user's server
-// command, so the wrap also broke the very server it was meant to protect.
-// Found 2026-09-22 in Codex's own log, not in ours — node9 had no idea the
-// server it wrapped was failing to start.
-export const MCP_WRAP_SUBCOMMAND = 'mcp-gateway';
-const LEGACY_MCP_WRAP_SUBCOMMAND = 'mcp';
+// The subcommand names and their history live in mcp-entry.ts, with the parser
+// that reads an entry. Re-exported: callers and tests import them from here.
+export { MCP_WRAP_SUBCOMMAND, isMcpWrapSubcommand };
 
 export function mcpWrapArgs(upstream: string): string[] {
   return [MCP_WRAP_SUBCOMMAND, '--upstream', upstream];
-}
-
-// Recognises the legacy subcommand too. An install still carrying it must read
-// back as OURS — otherwise teardown stops unwrapping it and the user is left
-// with a dead server and no way to undo it.
-export function isMcpWrapSubcommand(arg: unknown): boolean {
-  return arg === MCP_WRAP_SUBCOMMAND || arg === LEGACY_MCP_WRAP_SUBCOMMAND;
 }
 
 // Rewrites, in place, any node9 wrap still using the invalid subcommand, and
@@ -426,11 +659,15 @@ export function repairLegacyMcpWraps(
 ): string[] {
   const repaired: string[] = [];
   for (const [name, server] of Object.entries(servers)) {
-    if (!server || server.command !== 'node9') continue;
-    const args = server.args as unknown[] | undefined;
-    if (!Array.isArray(args)) continue;
-    if (args[0] !== LEGACY_MCP_WRAP_SUBCOMMAND || args[1] !== '--upstream') continue;
-    servers[name] = { ...server, args: [MCP_WRAP_SUBCOMMAND, ...args.slice(1)] };
+    const launch = server ? parseNode9Launch(server) : null;
+    if (!server || !launch) continue;
+    if (launch.subcommand !== LEGACY_MCP_WRAP_SUBCOMMAND || launch.rest[0] !== '--upstream')
+      continue;
+    // The launcher stays: an entry that pins its Node keeps its pin.
+    servers[name] = {
+      ...server,
+      args: [...launch.launcher.slice(1), MCP_WRAP_SUBCOMMAND, ...launch.rest],
+    };
     repaired.push(name);
   }
   return repaired;
@@ -464,38 +701,90 @@ export function isCodexAppManagedServer(
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-// Matches hook commands written by node9 in any of these forms:
-//   node9 check                       (global install, NODE9_TESTING)
-//   /path/to/node9 check              (global install, unquoted)
-//   "/path/to/node9" check            (global install, post-#185 quoted)
-//   /path/to/node /path/to/cli.js check       (npm link / local, pre-fix)
-//   "/path/to/node" "/path/to/cli.js" check   (npm link / local, quoted)
-// The optional `"?` after the binary/script name is the key: fullPathCommand
-// quotes paths (since #185, to survive spaces in $HOME), so a global binary
-// install emits `"/path/node9" check`. Without matching that, a freshly
-// wired install reads back as "not wired" — and setup, whose dedup check
-// uses this same predicate, appends duplicate hooks on every re-run.
-// The word-boundary prefix (?:^|[\s/\\"]) still blocks false matches on
-// binaries that merely contain "node9" (e.g. mynode9).
-export function isNode9Hook(cmd: string | undefined): boolean {
-  if (!cmd) return false;
-  return (
-    /(?:^|[\s/\\"])node9"? (?:check|log)/.test(cmd) ||
-    /(?:^|[\s/\\])cli\.js"? (?:check|log)/.test(cmd) ||
-    // The shim form: "<home>/.node9/bin/hook" check. Without this alternative a
-    // freshly wired install reads back as "not wired" and setup appends
-    // duplicate hooks on every re-run — the same trap the quoted-binary form
-    // fell into after #185.
-    /[/\\]\.node9[/\\]bin[/\\]hook"? (?:check|log)/.test(cmd)
-  );
+// ── Teardown ──────────────────────────────────────────────────────────────────
+
+// ── Claude Code's MCP file ────────────────────────────────────────────────────
+// Claude Code keeps its user-scope MCP servers in ~/.claude.json, the file
+// that also holds the rest of its state (projects, account, history) and that
+// it rewrites while it runs. node9 used to write ~/.claude/.mcp.json, a file
+// Claude Code does not load (checked against 2.1.92 and 2.1.259): `node9 init`
+// reported the MCP server added, and Claude Code never saw it or any wrap.
+//
+// Two rules follow from the file being Claude Code's own:
+//   - Every change is an edit of the servers map inside the file as it is at
+//     that moment (updateMcpServers), never a write-back of a copy read
+//     earlier. Setup waits on a prompt between its read and its write.
+//   - A file that does not parse is left alone. Replacing it with one that
+//     holds only node9's entry would cost the user their Claude Code state.
+
+function claudeMcpPath(homeDir: string): string {
+  return path.join(homeDir, '.claude.json');
 }
 
-// ── Teardown ──────────────────────────────────────────────────────────────────
+/** The servers in ~/.claude.json as they are now, or null when the file is
+ *  there and cannot be read as a config: the caller then leaves it alone. */
+function readClaudeMcpServers(mcpPath: string): Record<string, McpServer> | null {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(mcpPath, 'utf-8');
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? {} : null;
+  }
+  try {
+    const root = JSON.parse(raw) as ClaudeConfig | null;
+    if (!root || typeof root !== 'object' || Array.isArray(root)) return null;
+    const servers = root.mcpServers;
+    return servers && typeof servers === 'object' && !Array.isArray(servers) ? servers : {};
+  } catch {
+    return null;
+  }
+}
+
+/** Edit ~/.claude.json's servers; a failure is said, and does not stop setup. */
+function updateClaudeMcp(
+  mcpPath: string,
+  mutate: (servers: Record<string, McpServer>) => boolean
+): boolean {
+  try {
+    return updateMcpServers(mcpPath, 'json', mutate);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.log(chalk.yellow(`  ⚠️  Could not update ~/.claude.json: ${msg}`));
+    return false;
+  }
+}
+
+/**
+ * ~/.claude/.mcp.json, the file node9 wrote before. Claude Code does not load
+ * it, so whatever node9 left there does nothing: its own server entry is
+ * removed and its wraps are undone, which gives back the entries a person may
+ * have kept there. A file that held nothing else is deleted.
+ */
+function retireLegacyClaudeMcpFile(homeDir: string): void {
+  const legacyPath = path.join(homeDir, '.claude', '.mcp.json');
+  const legacy = readJson<ClaudeConfig>(legacyPath);
+  if (!legacy?.mcpServers || typeof legacy.mcpServers !== 'object') return;
+  const removedOwn = removeNode9McpServer(legacy.mcpServers);
+  const { unwrapped } = unwrapMcpServers(legacy.mcpServers);
+  if (!removedOwn && unwrapped.length === 0) return;
+  const onlyNode9 = Object.keys(legacy.mcpServers).length === 0 && Object.keys(legacy).length === 1;
+  if (onlyNode9) {
+    fs.rmSync(legacyPath, { force: true });
+    console.log(chalk.gray('  🧹 Removed ~/.claude/.mcp.json (Claude Code does not load it)'));
+  } else {
+    writeJson(legacyPath, legacy);
+    console.log(
+      chalk.gray(
+        "  🧹 Took node9's entries out of ~/.claude/.mcp.json (Claude Code does not load it)"
+      )
+    );
+  }
+}
 
 export function teardownClaude(): void {
   const homeDir = os.homedir();
   const hooksPath = path.join(homeDir, '.claude', 'settings.json');
-  const mcpPath = path.join(homeDir, '.claude', '.mcp.json');
+  const mcpPath = claudeMcpPath(homeDir);
   let changed = false;
 
   // Remove hook matchers from settings.json
@@ -519,42 +808,23 @@ export function teardownClaude(): void {
     }
   }
 
-  // Unwrap MCP servers in .claude.json
-  const claudeConfig = readJson<ClaudeConfig>(mcpPath);
-  if (claudeConfig?.mcpServers) {
-    let mcpChanged = false;
-
-    // Remove the node9 MCP server entry added by setup
-    if (removeNode9McpServer(claudeConfig.mcpServers)) {
-      mcpChanged = true;
-      console.log(chalk.green('  ✅ Removed node9 MCP server entry from ~/.claude/.mcp.json'));
-    }
-
-    for (const [name, server] of Object.entries(claudeConfig.mcpServers)) {
-      const args = server.args as string[] | undefined;
-      if (
-        server.command === 'node9' &&
-        Array.isArray(args) &&
-        isMcpWrapSubcommand(args[0]) &&
-        args[1] === '--upstream' &&
-        typeof args[2] === 'string'
-      ) {
-        const [originalCmd, ...originalArgs] = args[2].split(' ');
-        claudeConfig.mcpServers[name] = {
-          ...server,
-          command: originalCmd,
-          args: originalArgs.length ? originalArgs : undefined,
-        };
-        mcpChanged = true;
-      } else if (server.command === 'node9') {
-        // Not a wrapped entry (e.g. node9 mcp-server) — skip silently.
-      }
-    }
-    if (mcpChanged) {
-      writeJson(mcpPath, claudeConfig);
-      console.log(chalk.green('  ✅ Unwrapped MCP servers in ~/.claude/.mcp.json'));
-    }
+  // Unwrap MCP servers in ~/.claude.json
+  let removedOwn = false;
+  let unreadable: string[] = [];
+  const mcpChanged = updateClaudeMcp(mcpPath, (servers) => {
+    removedOwn = removeNode9McpServer(servers);
+    const result = unwrapMcpServers(servers);
+    unreadable = result.unreadable;
+    return removedOwn || result.unwrapped.length > 0;
+  });
+  if (removedOwn) {
+    console.log(chalk.green('  ✅ Removed node9 MCP server entry from ~/.claude.json'));
   }
+  printUnreadableWraps(unreadable, '~/.claude.json');
+  if (mcpChanged) {
+    console.log(chalk.green('  ✅ Unwrapped MCP servers in ~/.claude.json'));
+  }
+  retireLegacyClaudeMcpFile(homeDir);
 }
 
 export function teardownGemini(): void {
@@ -587,24 +857,9 @@ export function teardownGemini(): void {
       console.log(chalk.green('  ✅ Removed node9 MCP server entry from ~/.gemini/settings.json'));
     }
 
-    for (const [name, server] of Object.entries(settings.mcpServers)) {
-      const args = server.args as string[] | undefined;
-      if (
-        server.command === 'node9' &&
-        Array.isArray(args) &&
-        isMcpWrapSubcommand(args[0]) &&
-        args[1] === '--upstream' &&
-        typeof args[2] === 'string'
-      ) {
-        const [originalCmd, ...originalArgs] = args[2].split(' ');
-        settings.mcpServers[name] = {
-          ...server,
-          command: originalCmd,
-          args: originalArgs.length ? originalArgs : undefined,
-        };
-        changed = true;
-      }
-    }
+    const unwrapped = unwrapMcpServers(settings.mcpServers);
+    if (unwrapped.unwrapped.length > 0) changed = true;
+    printUnreadableWraps(unwrapped.unreadable, '~/.gemini/settings.json');
   }
 
   if (changed) {
@@ -618,6 +873,10 @@ export function teardownGemini(): void {
 export function teardownCursor(): void {
   const homeDir = os.homedir();
   const mcpPath = path.join(homeDir, '.cursor', 'mcp.json');
+
+  if (unwireCursorHooks(homeDir)) {
+    console.log(chalk.green('  ✅ Removed Node9 hooks from ~/.cursor/hooks.json'));
+  }
 
   const mcpConfig = readJson<CursorMcpConfig>(mcpPath);
   if (!mcpConfig?.mcpServers) {
@@ -633,24 +892,9 @@ export function teardownCursor(): void {
     console.log(chalk.green('  ✅ Removed node9 MCP server entry from ~/.cursor/mcp.json'));
   }
 
-  for (const [name, server] of Object.entries(mcpConfig.mcpServers)) {
-    const args = server.args as string[] | undefined;
-    if (
-      server.command === 'node9' &&
-      Array.isArray(args) &&
-      isMcpWrapSubcommand(args[0]) &&
-      args[1] === '--upstream' &&
-      typeof args[2] === 'string'
-    ) {
-      const [originalCmd, ...originalArgs] = args[2].split(' ');
-      mcpConfig.mcpServers[name] = {
-        ...server,
-        command: originalCmd,
-        args: originalArgs.length ? originalArgs : undefined,
-      };
-      changed = true;
-    }
-  }
+  const unwrapped = unwrapMcpServers(mcpConfig.mcpServers);
+  if (unwrapped.unwrapped.length > 0) changed = true;
+  printUnreadableWraps(unwrapped.unreadable, '~/.cursor/mcp.json');
 
   if (changed) {
     writeJson(mcpPath, mcpConfig);
@@ -662,18 +906,130 @@ export function teardownCursor(): void {
 
 // ── Claude Code ──────────────────────────────────────────────────────────────
 
+/**
+ * Leave one Claude hook event with working node9 hooks and no duplicates.
+ *
+ * - No node9 hook in the event: add one.
+ * - A node9 hook whose binary or cli.js is gone (or whose shape is legacy):
+ *   rewrite it to the current command.
+ * - A node9 hook that is then identical to an earlier one under the same
+ *   matcher: remove it, and drop a matcher this left empty.
+ *
+ * Detection goes through isNode9Hook, the predicate every other agent uses.
+ * This used a substring test (`includes('node9 check')`) that missed every
+ * quoted form, `"/old/bin/node9" check` and `".../cli.js" check` alike. After
+ * a move from a bun to an npm install the old PreToolUse/PostToolUse entries
+ * were neither recognised nor repaired; new ones were added beside them, and
+ * every Claude Code tool call then failed twice on the dead paths (#480).
+ *
+ * Returns true when the settings object changed.
+ */
+export function wireClaudeNode9Event(
+  settings: ClaudeSettings,
+  event: string,
+  subcommand: 'check' | 'log',
+  addedMessage: string
+): boolean {
+  if (!settings.hooks) settings.hooks = {};
+  const matchers = settings.hooks[event] ?? [];
+
+  // Repair and de-duplicate first, whatever else the event holds: a dead entry
+  // must not survive just because the event also needs a hook added.
+  let repaired = 0;
+  let removed = 0;
+  const emptied = new Set<HookMatcher>();
+  const seen = new Set<string>();
+  for (const m of matchers) {
+    if (!m || !Array.isArray(m.hooks)) continue;
+    const kept: HookEntry[] = [];
+    for (const h of m.hooks) {
+      const own = node9HookSubcommand(h?.command);
+      if (own) {
+        // Keep the hook's own subcommand: a stray `log` must not become a
+        // second `check` (or the reverse) just because of where it sits.
+        if (needsRewrite(h.command)) {
+          h.command = rewrittenHookCommand(h.command, own);
+          repaired++;
+        }
+        const key = `${m.matcher}\0${h.command}`;
+        if (seen.has(key)) {
+          removed++;
+          continue;
+        }
+        seen.add(key);
+      }
+      kept.push(h);
+    }
+    if (kept.length === 0 && m.hooks.length > 0) emptied.add(m);
+    m.hooks = kept;
+  }
+  const remaining = matchers.filter((m) => !emptied.has(m));
+  settings.hooks[event] = remaining;
+
+  // Only a node9 hook with THIS event's subcommand counts: a stray `node9 log`
+  // under PreToolUse must not stand in for the `check` that gates the call.
+  const hasNode9 = remaining.some(
+    (m) =>
+      Array.isArray(m?.hooks) && m.hooks.some((h) => node9HookSubcommand(h?.command) === subcommand)
+  );
+  let added = false;
+  if (!hasNode9) {
+    remaining.push({
+      matcher: '.*',
+      hooks: [{ type: 'command', command: fullPathCommand(subcommand), timeout: 600 }],
+    });
+    console.log(chalk.green(addedMessage));
+    added = true;
+  }
+
+  if (repaired > 0) {
+    console.log(chalk.yellow(`  🔧 ${event} hook repaired (stale path → current binary)`));
+  }
+  if (removed > 0) {
+    console.log(chalk.yellow(`  🔧 ${event}: removed ${removed} duplicate node9 hook(s)`));
+  }
+  return added || repaired > 0 || removed > 0;
+}
+
+/**
+ * node9 hook commands in a Claude settings object whose binary or cli.js no
+ * longer exists. Each one makes Claude Code print an error on every tool call
+ * (#480); doctor reports them.
+ */
+export function deadClaudeNode9Hooks(settings: ClaudeSettings | null): string[] {
+  const dead: string[] = [];
+  for (const matchers of Object.values(settings?.hooks ?? {})) {
+    if (!Array.isArray(matchers)) continue;
+    for (const m of matchers) {
+      if (!m || !Array.isArray(m.hooks)) continue;
+      for (const h of m.hooks) {
+        if (h && isNode9Hook(h.command) && isStaleHookCommand(h.command)) dead.push(h.command);
+      }
+    }
+  }
+  return dead;
+}
+
 export async function setupClaude(): Promise<void> {
   // Seed the MCP pin registry (#179) so absence-vs-empty is distinguishable.
   // Idempotent — no-op if file already exists.
   seedMcpPinsIfMissing();
 
   const homeDir = os.homedir();
-  const mcpPath = path.join(homeDir, '.claude', '.mcp.json');
+  const mcpPath = claudeMcpPath(homeDir);
   const hooksPath = path.join(homeDir, '.claude', 'settings.json');
 
-  const claudeConfig = readJson<ClaudeConfig>(mcpPath) ?? {};
-  const settings = readJson<ClaudeSettings>(hooksPath) ?? {};
-  const servers = claudeConfig.mcpServers ?? {};
+  const settings = readJsonToChange<ClaudeSettings>(hooksPath) ?? {};
+  // null: ~/.claude.json is there and does not parse. The hooks are still
+  // installed; the MCP part is skipped, and said.
+  const mcpReadable = readClaudeMcpServers(mcpPath) !== null;
+  if (!mcpReadable) {
+    console.log(
+      chalk.yellow(
+        '  ⚠️  ~/.claude.json could not be read as JSON, so node9 left it alone: no MCP server added, none wrapped.'
+      )
+    );
+  }
 
   let hooksChanged = false;
   let anythingChanged = false;
@@ -681,90 +1037,17 @@ export async function setupClaude(): Promise<void> {
   // ── Step 1: Pure additions — apply immediately, no prompt ────────────────
   if (!settings.hooks) settings.hooks = {};
 
-  const hasPreHook = settings.hooks.PreToolUse?.some((m) =>
-    m.hooks.some((h) => h.command?.includes('node9 check') || h.command?.includes('cli.js check'))
-  );
-  if (!hasPreHook) {
-    if (!settings.hooks.PreToolUse) settings.hooks.PreToolUse = [];
-    settings.hooks.PreToolUse.push({
-      matcher: '.*',
-      hooks: [{ type: 'command', command: fullPathCommand('check'), timeout: 600 }],
-    });
-    console.log(chalk.green('  ✅ PreToolUse hook added  → node9 check'));
-    hooksChanged = true;
-    anythingChanged = true;
-  } else if (settings.hooks.PreToolUse) {
-    // Self-heal: rewrite Node9 hooks whose absolute paths have vanished.
-    for (const matcher of settings.hooks.PreToolUse) {
-      for (const h of matcher.hooks) {
-        const cmd = h.command ?? '';
-        const isNode9 = cmd.includes('node9 check') || cmd.includes('cli.js check');
-        if (isNode9 && needsRewrite(cmd)) {
-          h.command = fullPathCommand('check');
-          console.log(chalk.yellow('  🔧 PreToolUse hook repaired (stale path → current binary)'));
-          hooksChanged = true;
-          anythingChanged = true;
-        }
-      }
-    }
-  }
-
-  const hasPostHook = settings.hooks.PostToolUse?.some((m) =>
-    m.hooks.some((h) => h.command?.includes('node9 log') || h.command?.includes('cli.js log'))
-  );
-  if (!hasPostHook) {
-    if (!settings.hooks.PostToolUse) settings.hooks.PostToolUse = [];
-    settings.hooks.PostToolUse.push({
-      matcher: '.*',
-      hooks: [{ type: 'command', command: fullPathCommand('log'), timeout: 600 }],
-    });
-    console.log(chalk.green('  ✅ PostToolUse hook added → node9 log'));
-    hooksChanged = true;
-    anythingChanged = true;
-  } else if (settings.hooks.PostToolUse) {
-    for (const matcher of settings.hooks.PostToolUse) {
-      for (const h of matcher.hooks) {
-        const cmd = h.command ?? '';
-        const isNode9 = cmd.includes('node9 log') || cmd.includes('cli.js log');
-        if (isNode9 && needsRewrite(cmd)) {
-          h.command = fullPathCommand('log');
-          console.log(chalk.yellow('  🔧 PostToolUse hook repaired (stale path → current binary)'));
-          hooksChanged = true;
-          anythingChanged = true;
-        }
-      }
-    }
-  }
-
-  // UserPromptSubmit — paste-into-prompt DLP. node9 check scans payload.prompt
-  // for credentials and blocks before the prompt ever reaches the model. Same
-  // shim as Codex; the agent-specific block response shape is selected inside
-  // check.ts via detectAiAgent.
-  const hasPromptHook = settings.hooks.UserPromptSubmit?.some((m) =>
-    m.hooks.some((h) => isNode9Hook(h.command))
-  );
-  if (!hasPromptHook) {
-    if (!settings.hooks.UserPromptSubmit) settings.hooks.UserPromptSubmit = [];
-    settings.hooks.UserPromptSubmit.push({
-      matcher: '.*',
-      hooks: [{ type: 'command', command: fullPathCommand('check'), timeout: 600 }],
-    });
-    console.log(chalk.green('  ✅ UserPromptSubmit hook added → node9 check (prompt DLP)'));
-    hooksChanged = true;
-    anythingChanged = true;
-  } else if (settings.hooks.UserPromptSubmit) {
-    for (const matcher of settings.hooks.UserPromptSubmit) {
-      for (const h of matcher.hooks) {
-        const cmd = h.command ?? '';
-        if (isNode9Hook(cmd) && needsRewrite(cmd)) {
-          h.command = fullPathCommand('check');
-          console.log(
-            chalk.yellow('  🔧 UserPromptSubmit hook repaired (stale path → current binary)')
-          );
-          hooksChanged = true;
-          anythingChanged = true;
-        }
-      }
+  // PreToolUse / PostToolUse / UserPromptSubmit (prompt DLP: node9 check scans
+  // payload.prompt for credentials and blocks before the prompt reaches the
+  // model; the Claude block shape is picked inside check.ts via detectAiAgent).
+  for (const [event, subcommand, added] of [
+    ['PreToolUse', 'check', '  ✅ PreToolUse hook added  → node9 check'],
+    ['PostToolUse', 'log', '  ✅ PostToolUse hook added → node9 log'],
+    ['UserPromptSubmit', 'check', '  ✅ UserPromptSubmit hook added → node9 check (prompt DLP)'],
+  ] as const) {
+    if (wireClaudeNode9Event(settings, event, subcommand, added)) {
+      hooksChanged = true;
+      anythingChanged = true;
     }
   }
 
@@ -773,14 +1056,19 @@ export async function setupClaude(): Promise<void> {
   // wrap loop below skips anything already commanded by node9, so without this
   // a broken wrap survives every upgrade with the user's own server dead. Like
   // the addition above there is nothing for the user to decide, so no prompt.
-  const repairedMcpWraps = repairLegacyMcpWraps(
-    servers as Record<string, { command?: string; args?: unknown }>
-  );
-  const addNode9McpServer = !hasNode9McpServer(servers);
-  if (addNode9McpServer || repairedMcpWraps.length > 0) {
-    if (addNode9McpServer) servers['node9'] = NODE9_MCP_SERVER_ENTRY;
-    claudeConfig.mcpServers = servers;
-    writeJson(mcpPath, claudeConfig);
+  let addNode9McpServer = false;
+  let repairedMcpWraps: string[] = [];
+  const mcpAdded =
+    mcpReadable &&
+    updateClaudeMcp(mcpPath, (servers) => {
+      repairedMcpWraps = repairLegacyMcpWraps(
+        servers as Record<string, { command?: string; args?: unknown }>
+      );
+      addNode9McpServer = !hasNode9McpServer(servers);
+      if (addNode9McpServer) servers['node9'] = node9SelfEntry();
+      return addNode9McpServer || repairedMcpWraps.length > 0;
+    });
+  if (mcpAdded) {
     if (addNode9McpServer) {
       console.log(chalk.green('  ✅ node9 MCP server added   → node9 mcp-server'));
     }
@@ -793,6 +1081,7 @@ export async function setupClaude(): Promise<void> {
     }
     anythingChanged = true;
   }
+  retireLegacyClaudeMcpFile(homeDir);
 
   // ── HUD (statusLine) — set alongside hooks in the same write ────────────
   const hudCommand = fullPathCommand('hud');
@@ -818,12 +1107,7 @@ export async function setupClaude(): Promise<void> {
   }
 
   // ── Step 2: Modifications — show preview and ask ─────────────────────────
-  const serversToWrap: Array<{ name: string; upstream: string }> = [];
-  for (const [name, server] of Object.entries(servers)) {
-    if (!server.command || server.command === 'node9') continue;
-    const upstream = mcpUpstreamString(server);
-    serversToWrap.push({ name, upstream });
-  }
+  const serversToWrap = mcpWrapCandidates(readClaudeMcpServers(mcpPath) ?? {});
 
   if (serversToWrap.length > 0) {
     console.log(chalk.bold('The following existing entries will be modified:\n'));
@@ -839,18 +1123,27 @@ export async function setupClaude(): Promise<void> {
 
     const proceed = await confirm({ message: 'Wrap these MCP servers?', default: true });
     if (proceed) {
-      for (const { name, upstream } of serversToWrap) {
-        servers[name] = {
-          ...servers[name],
-          command: 'node9',
-          args: mcpWrapArgs(upstream),
-        };
+      // The prompt may have waited minutes, and Claude Code rewrites this file
+      // while it runs: wrap what is in it NOW, and only the servers that were
+      // shown and are still unwrapped.
+      let wrapped = 0;
+      updateClaudeMcp(mcpPath, (servers) => {
+        const names = serversToWrap
+          .map((w) => w.name)
+          .filter((name) => servers[name] && classifyMcp(servers[name]) === 'ungoverned');
+        wrapMcpServers(servers, names);
+        wrapped = names.length;
+        return wrapped > 0;
+      });
+      if (wrapped > 0) {
+        console.log(chalk.green(`\n  ✅ ${wrapped} MCP server(s) wrapped`));
+        anythingChanged = true;
       }
-      claudeConfig.mcpServers = servers;
-      writeJson(mcpPath, claudeConfig);
-      console.log(chalk.green(`\n  ✅ ${serversToWrap.length} MCP server(s) wrapped`));
-      anythingChanged = true;
     } else {
+      settleWrap(
+        mcpPath,
+        serversToWrap.map((w) => w.name)
+      );
       console.log(chalk.yellow('  Skipped MCP server wrapping.'));
     }
     console.log('');
@@ -888,7 +1181,7 @@ export async function setupGemini(): Promise<void> {
   const homeDir = os.homedir();
   const settingsPath = path.join(homeDir, '.gemini', 'settings.json');
 
-  const settings = readJson<GeminiSettings>(settingsPath) ?? {};
+  const settings = readJsonToChange<GeminiSettings>(settingsPath) ?? {};
   const servers = settings.mcpServers ?? {};
 
   let hooksChanged = false;
@@ -954,7 +1247,7 @@ export async function setupGemini(): Promise<void> {
   );
   const addNode9McpServer = !hasNode9McpServer(servers);
   if (addNode9McpServer || repairedMcpWraps.length > 0) {
-    if (addNode9McpServer) servers['node9'] = NODE9_MCP_SERVER_ENTRY;
+    if (addNode9McpServer) servers['node9'] = node9SelfEntry();
     settings.mcpServers = servers;
     if (addNode9McpServer) {
       console.log(chalk.green('  ✅ node9 MCP server added   → node9 mcp-server'));
@@ -976,12 +1269,7 @@ export async function setupGemini(): Promise<void> {
   }
 
   // ── Step 2: Modifications — show preview and ask ─────────────────────────
-  const serversToWrap: Array<{ name: string; upstream: string }> = [];
-  for (const [name, server] of Object.entries(servers)) {
-    if (!server.command || server.command === 'node9') continue;
-    const upstream = mcpUpstreamString(server);
-    serversToWrap.push({ name, upstream });
-  }
+  const serversToWrap = mcpWrapCandidates(servers);
 
   if (serversToWrap.length > 0) {
     console.log(chalk.bold('The following existing entries will be modified:\n'));
@@ -997,18 +1285,19 @@ export async function setupGemini(): Promise<void> {
 
     const proceed = await confirm({ message: 'Wrap these MCP servers?', default: true });
     if (proceed) {
-      for (const { name, upstream } of serversToWrap) {
-        servers[name] = {
-          ...servers[name],
-          command: 'node9',
-          args: mcpWrapArgs(upstream),
-        };
-      }
+      wrapMcpServers(
+        servers,
+        serversToWrap.map((w) => w.name)
+      );
       settings.mcpServers = servers;
       writeJson(settingsPath, settings);
       console.log(chalk.green(`\n  ✅ ${serversToWrap.length} MCP server(s) wrapped`));
       anythingChanged = true;
     } else {
+      settleWrap(
+        settingsPath,
+        serversToWrap.map((w) => w.name)
+      );
       console.log(chalk.yellow('  Skipped MCP server wrapping.'));
     }
     console.log('');
@@ -1057,11 +1346,10 @@ export async function setupAntigravity(): Promise<void> {
   const hooksPath = path.join(homeDir, '.gemini', 'config', 'hooks.json');
   const mcpPath = path.join(homeDir, '.gemini', 'config', 'mcp_config.json');
 
-  // agy creates mcp_config.json as a 0-byte file on install — readJson
-  // treats the parse failure as null, so both that and a missing file
-  // land on `{}` here.
-  const hooksFile = readJson<AntigravityHooksFile>(hooksPath) ?? {};
-  const mcpConfig = readJson<AntigravityMcpConfig>(mcpPath) ?? {};
+  // agy creates mcp_config.json as a 0-byte file on install: an empty file
+  // reads as null, so both that and a missing file land on `{}` here.
+  const hooksFile = readJsonToChange<AntigravityHooksFile>(hooksPath) ?? {};
+  const mcpConfig = readJsonToChange<AntigravityMcpConfig>(mcpPath) ?? {};
   const servers = mcpConfig.mcpServers ?? {};
 
   let hooksChanged = false;
@@ -1161,7 +1449,7 @@ export async function setupAntigravity(): Promise<void> {
   );
   const addNode9McpServer = !hasNode9McpServer(servers);
   if (addNode9McpServer || repairedMcpWraps.length > 0) {
-    if (addNode9McpServer) servers['node9'] = NODE9_MCP_SERVER_ENTRY;
+    if (addNode9McpServer) servers['node9'] = node9SelfEntry();
     mcpConfig.mcpServers = servers;
     writeJson(mcpPath, mcpConfig);
     if (addNode9McpServer) {
@@ -1207,11 +1495,7 @@ export async function setupAntigravity(): Promise<void> {
   }
 
   // ── Step 2: Modifications — show preview and ask ─────────────────────────
-  const serversToWrap: Array<{ name: string; upstream: string }> = [];
-  for (const [name, server] of Object.entries(servers)) {
-    if (!server.command || server.command === 'node9') continue;
-    serversToWrap.push({ name, upstream: [server.command, ...(server.args ?? [])].join(' ') });
-  }
+  const serversToWrap = mcpWrapCandidates(servers);
 
   if (serversToWrap.length > 0) {
     console.log(chalk.bold('The following existing entries will be modified:\n'));
@@ -1227,18 +1511,19 @@ export async function setupAntigravity(): Promise<void> {
 
     const proceed = await confirm({ message: 'Wrap these MCP servers?', default: true });
     if (proceed) {
-      for (const { name, upstream } of serversToWrap) {
-        servers[name] = {
-          ...servers[name],
-          command: 'node9',
-          args: mcpWrapArgs(upstream),
-        };
-      }
+      wrapMcpServers(
+        servers,
+        serversToWrap.map((w) => w.name)
+      );
       mcpConfig.mcpServers = servers;
       writeJson(mcpPath, mcpConfig);
       console.log(chalk.green(`\n  ✅ ${serversToWrap.length} MCP server(s) wrapped`));
       anythingChanged = true;
     } else {
+      settleWrap(
+        mcpPath,
+        serversToWrap.map((w) => w.name)
+      );
       console.log(chalk.yellow('  Skipped MCP server wrapping.'));
     }
     console.log('');
@@ -1304,24 +1589,9 @@ export function teardownAntigravity(): void {
       );
     }
 
-    for (const [name, server] of Object.entries(mcpConfig.mcpServers)) {
-      const args = server.args as string[] | undefined;
-      if (
-        server.command === 'node9' &&
-        Array.isArray(args) &&
-        isMcpWrapSubcommand(args[0]) &&
-        args[1] === '--upstream' &&
-        typeof args[2] === 'string'
-      ) {
-        const [originalCmd, ...originalArgs] = args[2].split(' ');
-        mcpConfig.mcpServers[name] = {
-          ...server,
-          command: originalCmd,
-          args: originalArgs.length ? originalArgs : undefined,
-        };
-        mcpChanged = true;
-      }
-    }
+    const unwrapped = unwrapMcpServers(mcpConfig.mcpServers);
+    if (unwrapped.unwrapped.length > 0) mcpChanged = true;
+    printUnreadableWraps(unwrapped.unreadable, '~/.gemini/config/mcp_config.json');
     if (mcpChanged) {
       writeJson(mcpPath, mcpConfig);
       console.log(chalk.green('  ✅ Unwrapped MCP servers in ~/.gemini/config/mcp_config.json'));
@@ -1336,7 +1606,7 @@ export function teardownAntigravity(): void {
 // dir, so node9 owns a dedicated node9.json rather than editing the
 // auto-managed settings.json. Payload is byte-identical to Claude Code, so
 // check/log need no new dialect — only the --agent copilot flag (which also
-// selects the flat permissionDecision deny shape). All verified live against
+// selects the Copilot deny shape, see copilotPermissionAnswer). All verified live against
 // Copilot CLI 1.0.60 (doc/roadmap/copilot-target.md).
 
 // Copilot accepts bash / powershell / command; `command` is the
@@ -1364,26 +1634,24 @@ interface CopilotMcpConfig {
   [key: string]: unknown;
 }
 
-export async function setupCopilot(): Promise<void> {
-  seedMcpPinsIfMissing(); // #179
-  const homeDir = os.homedir();
+/**
+ * Write node9's hooks into ~/.copilot/hooks/node9.json. Copilot CLI reads
+ * that file, and so does VS Code's Copilot agent (docs roadmap/active/
+ * vscode-copilot-tools-design.md), so `agents add copilot` and
+ * `agents add vscode` both call this. Returns whether the file changed.
+ */
+export function wireCopilotHooks(homeDir: string = os.homedir()): boolean {
   const hooksPath = path.join(homeDir, '.copilot', 'hooks', 'node9.json');
-  const mcpPath = path.join(homeDir, '.copilot', 'mcp-config.json');
-
-  const hooksFile = readJson<CopilotHooksFile>(hooksPath) ?? { version: 1 };
+  const hooksFile = readJsonToChange<CopilotHooksFile>(hooksPath) ?? { version: 1 };
   if (!hooksFile.version) hooksFile.version = 1;
   if (!hooksFile.hooks) hooksFile.hooks = {};
 
-  const mcpConfig = readJson<CopilotMcpConfig>(mcpPath) ?? {};
-  const servers = mcpConfig.mcpServers ?? {};
-
   let hooksChanged = false;
-  let anythingChanged = false;
 
   // Each event registers one node9 command hook. timeoutSec is seconds;
   // preToolUse is fail-closed (a timeout DENIES the tool), so 600 s covers
   // slow human approvals without spuriously blocking. --agent copilot pins
-  // attribution AND selects the flat permissionDecision deny shape in check.
+  // attribution AND selects the Copilot deny shape in check.
   const addHook = (
     event: 'PreToolUse' | 'PostToolUse' | 'UserPromptSubmit',
     subcommand: string
@@ -1395,15 +1663,13 @@ export async function setupCopilot(): Promise<void> {
       hooksFile.hooks![event] = arr;
       console.log(chalk.green(`  ✅ ${event} hook added  → node9 ${subcommand.split(' ')[0]}`));
       hooksChanged = true;
-      anythingChanged = true;
     } else {
       // Self-heal: rewrite node9 hooks whose absolute paths have vanished.
       for (const h of arr) {
         if (h.command && isNode9Hook(h.command) && needsRewrite(h.command)) {
-          h.command = fullPathCommand(subcommand);
+          h.command = rewrittenHookCommand(h.command, subcommand);
           console.log(chalk.yellow(`  🔧 ${event} hook repaired (stale path → current binary)`));
           hooksChanged = true;
-          anythingChanged = true;
         }
       }
     }
@@ -1418,6 +1684,18 @@ export async function setupCopilot(): Promise<void> {
     writeJson(hooksPath, hooksFile);
     console.log('');
   }
+  return hooksChanged;
+}
+
+export async function setupCopilot(): Promise<void> {
+  seedMcpPinsIfMissing(); // #179
+  const homeDir = os.homedir();
+  const mcpPath = path.join(homeDir, '.copilot', 'mcp-config.json');
+
+  const mcpConfig = readJsonToChange<CopilotMcpConfig>(mcpPath) ?? {};
+  const servers = mcpConfig.mcpServers ?? {};
+
+  let anythingChanged = wireCopilotHooks(homeDir);
 
   // Add the node9 MCP server entry if not already present (pure addition).
   // Also repair any wrap left behind with the invalid `mcp` subcommand. The
@@ -1429,7 +1707,7 @@ export async function setupCopilot(): Promise<void> {
   );
   const addNode9McpServer = !hasNode9McpServer(servers);
   if (addNode9McpServer || repairedMcpWraps.length > 0) {
-    if (addNode9McpServer) servers['node9'] = NODE9_MCP_SERVER_ENTRY;
+    if (addNode9McpServer) servers['node9'] = node9SelfEntry();
     mcpConfig.mcpServers = servers;
     writeJson(mcpPath, mcpConfig);
     if (addNode9McpServer) {
@@ -1446,11 +1724,7 @@ export async function setupCopilot(): Promise<void> {
   }
 
   // Wrap existing non-node9 MCP servers.
-  const serversToWrap: Array<{ name: string; upstream: string }> = [];
-  for (const [name, server] of Object.entries(servers)) {
-    if (!server.command || server.command === 'node9') continue;
-    serversToWrap.push({ name, upstream: [server.command, ...(server.args ?? [])].join(' ') });
-  }
+  const serversToWrap = mcpWrapCandidates(servers);
 
   if (serversToWrap.length > 0) {
     console.log(chalk.bold('The following existing entries will be modified:\n'));
@@ -1466,18 +1740,19 @@ export async function setupCopilot(): Promise<void> {
 
     const proceed = await confirm({ message: 'Wrap these MCP servers?', default: true });
     if (proceed) {
-      for (const { name, upstream } of serversToWrap) {
-        servers[name] = {
-          ...servers[name],
-          command: 'node9',
-          args: mcpWrapArgs(upstream),
-        };
-      }
+      wrapMcpServers(
+        servers,
+        serversToWrap.map((w) => w.name)
+      );
       mcpConfig.mcpServers = servers;
       writeJson(mcpPath, mcpConfig);
       console.log(chalk.green(`\n  ✅ ${serversToWrap.length} MCP server(s) wrapped`));
       anythingChanged = true;
     } else {
+      settleWrap(
+        mcpPath,
+        serversToWrap.map((w) => w.name)
+      );
       console.log(chalk.yellow('  Skipped MCP server wrapping.'));
     }
     console.log('');
@@ -1530,6 +1805,15 @@ export function teardownCopilot(): void {
   } else {
     console.log(chalk.blue('  ℹ️  ~/.copilot/hooks/node9.json not found — nothing to remove'));
   }
+  // VS Code's Copilot agent runs the same hooks: with them gone it is back
+  // to its MCP servers only. Say so rather than drop it silently.
+  if (changed && fs.existsSync(path.join(homeDir, '.vscode'))) {
+    console.log(
+      chalk.yellow(
+        "  ⚠️  VS Code's Copilot agent used these hooks too. To keep it checked: node9 agents add vscode"
+      )
+    );
+  }
 
   // Unwrap MCP servers.
   const mcpConfig = readJson<CopilotMcpConfig>(mcpPath);
@@ -1541,24 +1825,9 @@ export function teardownCopilot(): void {
         chalk.green('  ✅ Removed node9 MCP server entry from ~/.copilot/mcp-config.json')
       );
     }
-    for (const [name, server] of Object.entries(mcpConfig.mcpServers)) {
-      const args = server.args as string[] | undefined;
-      if (
-        server.command === 'node9' &&
-        Array.isArray(args) &&
-        isMcpWrapSubcommand(args[0]) &&
-        args[1] === '--upstream' &&
-        typeof args[2] === 'string'
-      ) {
-        const [originalCmd, ...originalArgs] = args[2].split(' ');
-        mcpConfig.mcpServers[name] = {
-          ...server,
-          command: originalCmd,
-          args: originalArgs.length ? originalArgs : undefined,
-        };
-        mcpChanged = true;
-      }
-    }
+    const unwrapped = unwrapMcpServers(mcpConfig.mcpServers);
+    if (unwrapped.unwrapped.length > 0) mcpChanged = true;
+    printUnreadableWraps(unwrapped.unreadable, '~/.copilot/mcp-config.json');
     if (mcpChanged) {
       writeJson(mcpPath, mcpConfig);
       console.log(chalk.green('  ✅ Unwrapped MCP servers in ~/.copilot/mcp-config.json'));
@@ -1723,19 +1992,188 @@ export function detectAgents(homeDir: string = os.homedir()): {
   };
 }
 
+// ── Grok Build (formerly Cursor): native hooks ───────────────────────────────
+
+/** One entry in ~/.cursor/hooks.json (Grok Build hooks docs). */
+interface CursorHookEntry {
+  command?: string;
+  type?: string;
+  /** Seconds. */
+  timeout?: number;
+  failClosed?: boolean;
+  matcher?: string;
+  [key: string]: unknown;
+}
+
+interface CursorHooksFile {
+  version?: number;
+  hooks?: Record<string, CursorHookEntry[] | unknown>;
+  [key: string]: unknown;
+}
+
+/**
+ * The events node9 wires: the three it wires for Claude Code, `stop` for the
+ * turn's tokens, and `beforeReadFile` for a credential in what is read. The app's preToolUse covers every tool (shell, file
+ * reads and writes with their content, MCP, subagents), so its per-kind
+ * events (beforeShellExecution, beforeReadFile, ...) would only check the
+ * same call twice.
+ */
+const CURSOR_NODE9_EVENTS = [
+  ['preToolUse', 'check --agent cursor'],
+  ['beforeSubmitPrompt', 'check --agent cursor'],
+  ['postToolUse', 'log --agent cursor'],
+  // The turn's tokens, for cost and the spend budget (cost-cursor.ts).
+  ['stop', 'log --agent cursor'],
+  // The content of a file the agent reads, before the model sees it: a
+  // credential in it stops the read (R4).
+  ['beforeReadFile', 'check --agent cursor'],
+] as const;
+
+/** Seconds: room for a person to answer a review, as for every other agent. */
+const CURSOR_HOOK_TIMEOUT_S = 600;
+
+function cursorHooksPath(homeDir: string): string {
+  return path.join(homeDir, '.cursor', 'hooks.json');
+}
+
+/**
+ * Write node9's entries into ~/.cursor/hooks.json, next to whatever else is
+ * there: entries that are not node9's are kept as they are; a node9 entry
+ * whose node9 is gone is rewritten; a second copy of a node9 entry is removed.
+ * A file that does not parse is left alone (it holds the user's own hooks).
+ * `failClosed` follows the machine's onHookError: a hook that crashes or times
+ * out stops the call only where the machine asked for that.
+ *
+ * Returns whether the file changed, or 'unreadable'.
+ */
+export function wireCursorHooks(homeDir: string = os.homedir()): boolean | 'unreadable' {
+  const hooksPath = cursorHooksPath(homeDir);
+  let file: CursorHooksFile = { version: 1 };
+  if (fs.existsSync(hooksPath)) {
+    try {
+      const parsed: unknown = JSON.parse(fs.readFileSync(hooksPath, 'utf-8'));
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return 'unreadable';
+      }
+      file = parsed as CursorHooksFile;
+    } catch {
+      return 'unreadable';
+    }
+  }
+  if (file.version === undefined) file.version = 1;
+  if (file.hooks === undefined) file.hooks = {};
+  if (!file.hooks || typeof file.hooks !== 'object' || Array.isArray(file.hooks)) {
+    return 'unreadable';
+  }
+  const hooks = file.hooks as Record<string, unknown>;
+  // An event that holds something other than a list is the user's own shape:
+  // left alone, like a file that does not parse.
+  for (const [event] of CURSOR_NODE9_EVENTS) {
+    if (hooks[event] !== undefined && !Array.isArray(hooks[event])) return 'unreadable';
+  }
+  const failClosed = readHookErrorPolicy(homeDir).policy === 'block';
+
+  let changed = false;
+  for (const [event, subcommand] of CURSOR_NODE9_EVENTS) {
+    const current = Array.isArray(hooks[event]) ? (hooks[event] as CursorHookEntry[]) : [];
+    const kept: CursorHookEntry[] = [];
+    let own: CursorHookEntry | undefined;
+    for (const entry of current) {
+      if (entry && isNode9Hook(entry.command)) {
+        if (own) {
+          changed = true; // a second node9 entry: dropped
+          continue;
+        }
+        own = entry;
+      }
+      kept.push(entry);
+    }
+    if (!own) {
+      own = { command: fullPathCommand(subcommand) };
+      kept.push(own);
+      changed = true;
+      console.log(chalk.green(`  ✅ ${event} hook added → node9 ${subcommand.split(' ')[0]}`));
+    } else if (
+      !isNode9CursorHookCommand(own.command) ||
+      node9HookSubcommand(own.command) !== subcommand.split(' ')[0] ||
+      needsRewrite(own.command!)
+    ) {
+      own.command = fullPathCommand(subcommand);
+      changed = true;
+      console.log(chalk.yellow(`  🔧 ${event} hook repaired → current node9`));
+    }
+    if (own.timeout !== CURSOR_HOOK_TIMEOUT_S) {
+      own.timeout = CURSOR_HOOK_TIMEOUT_S;
+      changed = true;
+    }
+    if ((own.failClosed === true) !== failClosed) {
+      if (failClosed) own.failClosed = true;
+      else delete own.failClosed;
+      changed = true;
+    }
+    if (kept.length !== current.length) changed = true;
+    hooks[event] = kept;
+  }
+  if (changed) writeJson(hooksPath, file);
+  return changed;
+}
+
+/** Remove node9's entries from ~/.cursor/hooks.json; delete the file when
+ *  nothing else is left in it. Returns whether anything was removed. */
+export function unwireCursorHooks(homeDir: string = os.homedir()): boolean {
+  const hooksPath = cursorHooksPath(homeDir);
+  const file = readJson<CursorHooksFile>(hooksPath);
+  if (!file?.hooks || typeof file.hooks !== 'object') return false;
+  const hooks = file.hooks as Record<string, unknown>;
+  let removed = false;
+  for (const event of Object.keys(hooks)) {
+    const entries = hooks[event];
+    if (!Array.isArray(entries)) continue;
+    const kept = entries.filter((e) => !(e && isNode9Hook((e as CursorHookEntry).command)));
+    if (kept.length === entries.length) continue;
+    removed = true;
+    if (kept.length === 0) delete hooks[event];
+    else hooks[event] = kept;
+  }
+  if (!removed) return false;
+  const onlyVersionLeft =
+    Object.keys(hooks).length === 0 &&
+    Object.keys(file).every((k) => k === 'version' || k === 'hooks');
+  if (onlyVersionLeft) {
+    try {
+      fs.unlinkSync(hooksPath);
+      return true;
+    } catch {
+      /* fall through: write what is left */
+    }
+  }
+  writeJson(hooksPath, file);
+  return true;
+}
+
 export async function setupCursor(): Promise<void> {
   seedMcpPinsIfMissing(); // #179
   const homeDir = os.homedir();
   const mcpPath = path.join(homeDir, '.cursor', 'mcp.json');
 
-  const mcpConfig = readJson<CursorMcpConfig>(mcpPath) ?? {};
+  const mcpConfig = readJsonToChange<CursorMcpConfig>(mcpPath) ?? {};
   const servers = mcpConfig.mcpServers ?? {};
 
   let anythingChanged = false;
 
-  // Note: Cursor does not yet support a pre-execution hooks file.
-  // Native hook mode is pending Cursor shipping that capability.
-  // MCP proxy wrapping is the supported protection method for now.
+  // Native hooks (~/.cursor/hooks.json): every tool call, every prompt, and
+  // the record of each call that ran. The MCP wrap below stays: it also
+  // scans what a tool returns.
+  const wired = wireCursorHooks(homeDir);
+  if (wired === 'unreadable') {
+    console.log(
+      chalk.yellow(
+        '  ⚠️  ~/.cursor/hooks.json could not be read as JSON, so node9 left it alone: no hook added.'
+      )
+    );
+  } else if (wired) {
+    anythingChanged = true;
+  }
 
   // Add the node9 MCP server entry if not already present (pure addition — no prompt)
   // Also repair any wrap left behind with the invalid `mcp` subcommand. The
@@ -1747,7 +2185,7 @@ export async function setupCursor(): Promise<void> {
   );
   const addNode9McpServer = !hasNode9McpServer(servers);
   if (addNode9McpServer || repairedMcpWraps.length > 0) {
-    if (addNode9McpServer) servers['node9'] = NODE9_MCP_SERVER_ENTRY;
+    if (addNode9McpServer) servers['node9'] = node9SelfEntry();
     mcpConfig.mcpServers = servers;
     writeJson(mcpPath, mcpConfig);
     if (addNode9McpServer) {
@@ -1764,12 +2202,7 @@ export async function setupCursor(): Promise<void> {
   }
 
   // ── Modifications — show preview and ask ─────────────────────────
-  const serversToWrap: Array<{ name: string; upstream: string }> = [];
-  for (const [name, server] of Object.entries(servers)) {
-    if (!server.command || server.command === 'node9') continue;
-    const upstream = mcpUpstreamString(server);
-    serversToWrap.push({ name, upstream });
-  }
+  const serversToWrap = mcpWrapCandidates(servers);
 
   if (serversToWrap.length > 0) {
     console.log(chalk.bold('The following existing entries will be modified:\n'));
@@ -1785,47 +2218,34 @@ export async function setupCursor(): Promise<void> {
 
     const proceed = await confirm({ message: 'Wrap these MCP servers?', default: true });
     if (proceed) {
-      for (const { name, upstream } of serversToWrap) {
-        servers[name] = {
-          ...servers[name],
-          command: 'node9',
-          args: mcpWrapArgs(upstream),
-        };
-      }
+      wrapMcpServers(
+        servers,
+        serversToWrap.map((w) => w.name)
+      );
       mcpConfig.mcpServers = servers;
       writeJson(mcpPath, mcpConfig);
       console.log(chalk.green(`\n  ✅ ${serversToWrap.length} MCP server(s) wrapped`));
       anythingChanged = true;
     } else {
+      settleWrap(
+        mcpPath,
+        serversToWrap.map((w) => w.name)
+      );
       console.log(chalk.yellow('  Skipped MCP server wrapping.'));
     }
     console.log('');
   }
 
   // ── Summary ───────────────────────────────────────────────────────────────
-  console.log(
-    chalk.yellow(
-      '  ⚠️  Note: Cursor does not yet support native pre-execution hooks.\n' +
-        '     MCP proxy wrapping is the only supported protection mode for Cursor.'
-    )
-  );
-  console.log('');
-
-  if (!anythingChanged && serversToWrap.length === 0) {
-    console.log(
-      chalk.blue(
-        'ℹ️  No MCP servers found to wrap. Add MCP servers to ~/.cursor/mcp.json and re-run.'
-      )
-    );
+  if (!anythingChanged) {
+    console.log(chalk.blue('ℹ️  Node9 is already fully configured for Grok Build (Cursor).'));
     printDaemonTip();
     return;
   }
 
-  if (anythingChanged) {
-    console.log(chalk.green.bold('🛡️  Node9 is now protecting Cursor via MCP proxy!'));
-    console.log(chalk.gray('    Restart Cursor for changes to take effect.'));
-    printDaemonTip();
-  }
+  console.log(chalk.green.bold('🛡️  Node9 is now protecting Grok Build (Cursor)!'));
+  console.log(chalk.gray('    Restart Grok Build for changes to take effect.'));
+  printDaemonTip();
 }
 
 // ── Codex ─────────────────────────────────────────────────────────────────────
@@ -1862,18 +2282,49 @@ interface CodexHooksFile {
 //   mcp__*       — MCP tool gating (mirrors Claude Code)
 const CODEX_PRE_TOOL_MATCHERS = ['^Bash$', '^apply_patch$', '^mcp__.*'];
 
+// Codex's SessionStart payload has no turn_id (the Codex fingerprint), so the
+// command names the agent. It carries the session notice only: UX, short timeout.
+const CODEX_SESSION_START_SUBCOMMAND = 'check --agent codex';
+
+/** Every command node9 writes into ~/.codex/hooks.json: the set `node9 init`
+ *  asks Codex to trust (byte-identical commands only, see selectHooksToTrust). */
+/**
+ * A Codex hook command. Codex trusts a hook by its exact text, and node9's
+ * trust step runs only from setup, so moving a working global-install hook
+ * onto the shim could leave it untrusted and skipped. Codex keeps the bin
+ * form; the PATH-node fix covers the other agents.
+ */
+function codexHookCommand(subcommand: string): string {
+  return fullPathCommand(subcommand, process.platform, os.homedir(), { pinGlobalBin: false });
+}
+
+export function codexHookCommands(): string[] {
+  return [
+    codexHookCommand('check'),
+    codexHookCommand('log'),
+    codexHookCommand(CODEX_SESSION_START_SUBCOMMAND),
+  ];
+}
+
 function readToml<T>(filePath: string): T | null {
   try {
     if (fs.existsSync(filePath)) {
       return parseToml(fs.readFileSync(filePath, 'utf-8')) as T;
     }
   } catch {
-    // ignore corrupt or missing files
+    // ignore corrupt or missing files (unattended: see readJson)
+    refuseUnparseableInUnattended(filePath, 'TOML');
   }
   return null;
 }
 
+/** readJsonToChange, for a TOML file. */
+function readTomlToChange<T>(filePath: string): T | null {
+  return readConfigToChange<T>(filePath, 'TOML', (text) => parseToml(text));
+}
+
 function writeToml(filePath: string, data: unknown): void {
+  backupBeforeUnattendedWrite(filePath);
   const dir = path.dirname(filePath);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(filePath, stringifyToml(data as Record<string, unknown>));
@@ -1885,7 +2336,7 @@ export async function setupCodex(): Promise<void> {
   const configPath = path.join(homeDir, '.codex', 'config.toml');
   const hooksPath = path.join(homeDir, '.codex', 'hooks.json');
 
-  const config = readToml<CodexConfig>(configPath) ?? {};
+  const config = readTomlToChange<CodexConfig>(configPath) ?? {};
   const servers = config.mcp_servers ?? {};
 
   let anythingChanged = false;
@@ -1895,7 +2346,7 @@ export async function setupCodex(): Promise<void> {
   // Claude-compatible payload shape. Wire the same `node9 check` / `node9 log`
   // shims used by setupClaudeCode so Bash + apply_patch + prompt-submit are
   // shield-evaluated, not just MCP traffic.
-  const hooksFile = readJson<CodexHooksFile>(hooksPath) ?? {};
+  const hooksFile = readJsonToChange<CodexHooksFile>(hooksPath) ?? {};
   if (!hooksFile.hooks) hooksFile.hooks = {};
   let hooksChanged = false;
 
@@ -1906,7 +2357,7 @@ export async function setupCodex(): Promise<void> {
     if (!existing) {
       hooksFile.hooks.PreToolUse.push({
         matcher,
-        hooks: [{ type: 'command', command: fullPathCommand('check'), timeout: 600 }],
+        hooks: [{ type: 'command', command: codexHookCommand('check'), timeout: 600 }],
       });
       hooksChanged = true;
     } else if (!existing.hooks.some((h) => isNode9Hook(h.command ?? ''))) {
@@ -1919,14 +2370,14 @@ export async function setupCodex(): Promise<void> {
       // foreign ^Bash$ hook survived a full remove + add cycle.
       // Append rather than replace: Codex runs every hook under a matcher, so
       // the user's own command keeps working alongside ours.
-      existing.hooks.push({ type: 'command', command: fullPathCommand('check'), timeout: 600 });
+      existing.hooks.push({ type: 'command', command: codexHookCommand('check'), timeout: 600 });
       hooksChanged = true;
     } else {
       // Self-heal stale absolute paths (mirrors setupClaudeCode behavior).
       for (const h of existing.hooks) {
         const cmd = h.command ?? '';
-        if (isNode9Hook(cmd) && needsRewrite(cmd)) {
-          h.command = fullPathCommand('check');
+        if (isNode9Hook(cmd) && needsRewrite(cmd, process.platform, { pathNode: false })) {
+          h.command = codexHookCommand('check');
           hooksChanged = true;
         }
       }
@@ -1940,15 +2391,15 @@ export async function setupCodex(): Promise<void> {
   );
   if (!hasPromptHook) {
     hooksFile.hooks.UserPromptSubmit.push({
-      hooks: [{ type: 'command', command: fullPathCommand('check'), timeout: 600 }],
+      hooks: [{ type: 'command', command: codexHookCommand('check'), timeout: 600 }],
     });
     hooksChanged = true;
   } else {
     for (const m of hooksFile.hooks.UserPromptSubmit) {
       for (const h of m.hooks) {
         const cmd = h.command ?? '';
-        if (isNode9Hook(cmd) && needsRewrite(cmd)) {
-          h.command = fullPathCommand('check');
+        if (isNode9Hook(cmd) && needsRewrite(cmd, process.platform, { pathNode: false })) {
+          h.command = codexHookCommand('check');
           hooksChanged = true;
         }
       }
@@ -1963,15 +2414,43 @@ export async function setupCodex(): Promise<void> {
   if (!hasPostHook) {
     hooksFile.hooks.PostToolUse.push({
       matcher: '.*',
-      hooks: [{ type: 'command', command: fullPathCommand('log'), timeout: 600 }],
+      hooks: [{ type: 'command', command: codexHookCommand('log'), timeout: 600 }],
     });
     hooksChanged = true;
   } else {
     for (const m of hooksFile.hooks.PostToolUse) {
       for (const h of m.hooks) {
         const cmd = h.command ?? '';
-        if (isNode9Hook(cmd) && needsRewrite(cmd)) {
-          h.command = fullPathCommand('log');
+        if (isNode9Hook(cmd) && needsRewrite(cmd, process.platform, { pathNode: false })) {
+          h.command = codexHookCommand('log');
+          hooksChanged = true;
+        }
+      }
+    }
+  }
+
+  // SessionStart — the session notice ("node9 is on", at which level).
+  if (!hooksFile.hooks.SessionStart) hooksFile.hooks.SessionStart = [];
+  const hasStartHook = hooksFile.hooks.SessionStart.some((m) =>
+    m.hooks.some((h) => isNode9Hook(h.command))
+  );
+  if (!hasStartHook) {
+    hooksFile.hooks.SessionStart.push({
+      hooks: [
+        {
+          type: 'command',
+          command: codexHookCommand(CODEX_SESSION_START_SUBCOMMAND),
+          timeout: 30,
+        },
+      ],
+    });
+    hooksChanged = true;
+  } else {
+    for (const m of hooksFile.hooks.SessionStart) {
+      for (const h of m.hooks) {
+        const cmd = h.command ?? '';
+        if (isNode9Hook(cmd) && needsRewrite(cmd, process.platform, { pathNode: false })) {
+          h.command = codexHookCommand(CODEX_SESSION_START_SUBCOMMAND);
           hooksChanged = true;
         }
       }
@@ -1994,12 +2473,19 @@ export async function setupCodex(): Promise<void> {
   // wrap loop below skips anything already commanded by node9, so without this
   // a broken wrap survives every upgrade with the user's own server dead. Like
   // the addition above there is nothing for the user to decide, so no prompt.
-  const repairedMcpWraps = repairLegacyMcpWraps(
-    servers as Record<string, { command?: string; args?: unknown }>
-  );
-  const addNode9McpServer = !hasNode9McpServer(servers);
+  //
+  // Unattended (the daemon adding node9 by itself, node9-proxy#522 phase 4):
+  // config.toml is not written at all. writeToml rewrites the whole file and
+  // drops the user's comments, which is why the daemon's MCP reconciler never
+  // rewrites TOML either. The hooks above are what check Codex's shell, patch
+  // and prompt; its MCP servers wait for a person to run `node9 agents add codex`.
+  const tomlAllowed = !isUnattended();
+  const repairedMcpWraps = tomlAllowed
+    ? repairLegacyMcpWraps(servers as Record<string, { command?: string; args?: unknown }>)
+    : [];
+  const addNode9McpServer = tomlAllowed && !hasNode9McpServer(servers);
   if (addNode9McpServer || repairedMcpWraps.length > 0) {
-    if (addNode9McpServer) servers['node9'] = NODE9_MCP_SERVER_ENTRY;
+    if (addNode9McpServer) servers['node9'] = node9SelfEntry();
     config.mcp_servers = servers;
     writeToml(configPath, config);
     if (addNode9McpServer) {
@@ -2018,17 +2504,15 @@ export async function setupCodex(): Promise<void> {
   // ── Modifications — show preview and ask ─────────────────────────
   const serversToWrap: Array<{ name: string; upstream: string }> = [];
   const appManaged: string[] = [];
-  for (const [name, server] of Object.entries(servers)) {
-    if (!server.command || server.command === 'node9') continue;
+  for (const candidate of tomlAllowed ? mcpWrapCandidates(servers) : []) {
     // Entries the Codex app owns are not ours to wrap — see
     // isCodexAppManagedServer. Skipping them is the fix for a wrap that broke
     // the app's own tooling and never stuck.
-    if (isCodexAppManagedServer(name, server)) {
-      appManaged.push(name);
+    if (isCodexAppManagedServer(candidate.name, servers[candidate.name])) {
+      appManaged.push(candidate.name);
       continue;
     }
-    const upstream = mcpUpstreamString(server);
-    serversToWrap.push({ name, upstream });
+    serversToWrap.push(candidate);
   }
 
   if (appManaged.length > 0) {
@@ -2051,18 +2535,19 @@ export async function setupCodex(): Promise<void> {
 
     const proceed = await confirm({ message: 'Wrap these MCP servers?', default: true });
     if (proceed) {
-      for (const { name, upstream } of serversToWrap) {
-        servers[name] = {
-          ...servers[name],
-          command: 'node9',
-          args: mcpWrapArgs(upstream),
-        };
-      }
+      wrapMcpServers(
+        servers,
+        serversToWrap.map((w) => w.name)
+      );
       config.mcp_servers = servers;
       writeToml(configPath, config);
       console.log(chalk.green(`\n  ✅ ${serversToWrap.length} MCP server(s) wrapped`));
       anythingChanged = true;
     } else {
+      settleWrap(
+        configPath,
+        serversToWrap.map((w) => w.name)
+      );
       console.log(chalk.yellow('  Skipped MCP server wrapping.'));
     }
     console.log('');
@@ -2103,7 +2588,10 @@ export async function setupCodex(): Promise<void> {
   // succeeds, because the hooks ARE installed and MCP/network protection is
   // already live — only shell gating waits on trust.
   const ensureCodexTrust = async (): Promise<void> => {
-    const outcome = await establishCodexTrust([fullPathCommand('check'), fullPathCommand('log')]);
+    // When Codex agrees it records the trust in config.toml itself. Unattended,
+    // that file is kept as it was first, like any file node9 writes.
+    backupBeforeUnattendedWrite(configPath);
+    const outcome = await establishCodexTrust(codexHookCommands());
     if (outcome.ok) {
       console.log(chalk.green('  ✅ Trusted with Codex'));
       return;
@@ -2149,7 +2637,7 @@ export function teardownCodex(): void {
   const hooksFile = readJson<CodexHooksFile>(hooksPath);
   if (hooksFile?.hooks) {
     let hooksChanged = false;
-    for (const event of ['PreToolUse', 'PostToolUse', 'UserPromptSubmit'] as const) {
+    for (const event of ['PreToolUse', 'PostToolUse', 'UserPromptSubmit', 'SessionStart']) {
       const before = hooksFile.hooks[event]?.length ?? 0;
       hooksFile.hooks[event] = hooksFile.hooks[event]?.filter(
         (m) => !m.hooks.some((h) => isNode9Hook(h.command))
@@ -2177,24 +2665,9 @@ export function teardownCodex(): void {
     console.log(chalk.green('  ✅ Removed node9 MCP server entry from ~/.codex/config.toml'));
   }
 
-  for (const [name, server] of Object.entries(config.mcp_servers)) {
-    const args = server.args as string[] | undefined;
-    if (
-      server.command === 'node9' &&
-      Array.isArray(args) &&
-      isMcpWrapSubcommand(args[0]) &&
-      args[1] === '--upstream' &&
-      typeof args[2] === 'string'
-    ) {
-      const [originalCmd, ...originalArgs] = args[2].split(' ');
-      config.mcp_servers[name] = {
-        ...server,
-        command: originalCmd,
-        args: originalArgs.length ? originalArgs : undefined,
-      };
-      changed = true;
-    }
-  }
+  const unwrapped = unwrapMcpServers(config.mcp_servers);
+  if (unwrapped.unwrapped.length > 0) changed = true;
+  printUnreadableWraps(unwrapped.unreadable, '~/.codex/config.toml');
 
   if (changed) {
     writeToml(configPath, config);
@@ -2210,7 +2683,7 @@ export function setupHud(): void {
   const homeDir = os.homedir();
   const hooksPath = path.join(homeDir, '.claude', 'settings.json');
 
-  const settings = readJson<ClaudeSettings>(hooksPath) ?? {};
+  const settings = readJsonToChange<ClaudeSettings>(hooksPath) ?? {};
 
   const hudCommand = fullPathCommand('hud');
   // Claude Code expects statusLine as { command: string }, not a bare string.
@@ -2279,12 +2752,75 @@ interface WindsurfMcpConfig {
   [key: string]: unknown;
 }
 
+/**
+ * The closing lines of an MCP-only setup (Windsurf, Claude Desktop). The app
+ * runs no commands of its own, so node9 checks only its MCP servers, and
+ * "protecting" is said only when every server it has runs through node9. A
+ * server the user declined to wrap is named also when nothing was written
+ * this run (node9-proxy#534).
+ */
+function printMcpOnlyOutcome(
+  app: string,
+  servers: Record<string, McpServer>,
+  changed: boolean
+): void {
+  let checked = 0;
+  let remote = 0;
+  let unwrapped = 0;
+  for (const server of Object.values(servers)) {
+    const state = classifyMcp(server);
+    if (state === 'gatewayed') checked++;
+    else if (state === 'remote') remote++;
+    else if (state === 'ungoverned') unwrapped++;
+  }
+  if (unwrapped > 0) {
+    console.log(
+      chalk.yellow(
+        `  ⚠️  ${unwrapped} MCP server(s) in ${app} still run without node9.\n` +
+          '     Run this command again to wrap them.'
+      )
+    );
+  }
+  if (remote > 0) {
+    // A server reached over a URL is not started by the app, so node9 cannot
+    // stand in front of it.
+    console.log(
+      chalk.yellow(
+        `  ⚠️  ${remote} remote MCP server(s) in ${app} are reached over the network; node9 does not check their calls.`
+      )
+    );
+  }
+  if (!changed) {
+    if (unwrapped === 0) {
+      console.log(chalk.blue(`ℹ️  Node9 is already fully configured for ${app}.`));
+      printDaemonTip();
+    }
+    return;
+  }
+  if (checked > 0 && unwrapped === 0 && remote === 0) {
+    console.log(chalk.green.bold(`🛡️  Node9 is now protecting ${app} via MCP proxy!`));
+  } else if (checked > 0) {
+    console.log(chalk.green.bold(`🛡️  Node9 now checks ${checked} MCP server(s) in ${app}.`));
+  } else {
+    console.log(chalk.green.bold(`✅ node9 tools are now available in ${app}.`));
+    if (unwrapped === 0 && remote === 0) {
+      console.log(
+        chalk.gray(
+          `    ${app} has no MCP servers of its own, so there is nothing for node9 to check yet.`
+        )
+      );
+    }
+  }
+  console.log(chalk.gray(`    Restart ${app} for changes to take effect.`));
+  printDaemonTip();
+}
+
 export async function setupWindsurf(): Promise<void> {
   seedMcpPinsIfMissing(); // #179
   const homeDir = os.homedir();
   const mcpPath = path.join(homeDir, '.codeium', 'windsurf', 'mcp_config.json');
 
-  const mcpConfig = readJson<WindsurfMcpConfig>(mcpPath) ?? {};
+  const mcpConfig = readJsonToChange<WindsurfMcpConfig>(mcpPath) ?? {};
   const servers = mcpConfig.mcpServers ?? {};
 
   let anythingChanged = false;
@@ -2298,7 +2834,7 @@ export async function setupWindsurf(): Promise<void> {
   );
   const addNode9McpServer = !hasNode9McpServer(servers);
   if (addNode9McpServer || repairedMcpWraps.length > 0) {
-    if (addNode9McpServer) servers['node9'] = NODE9_MCP_SERVER_ENTRY;
+    if (addNode9McpServer) servers['node9'] = node9SelfEntry();
     mcpConfig.mcpServers = servers;
     writeJson(mcpPath, mcpConfig);
     if (addNode9McpServer) {
@@ -2315,11 +2851,7 @@ export async function setupWindsurf(): Promise<void> {
   }
 
   // Wrap existing non-node9 MCP servers
-  const serversToWrap: Array<{ name: string; upstream: string }> = [];
-  for (const [name, server] of Object.entries(servers)) {
-    if (!server.command || server.command === 'node9') continue;
-    serversToWrap.push({ name, upstream: [server.command, ...(server.args ?? [])].join(' ') });
-  }
+  const serversToWrap = mcpWrapCandidates(servers);
 
   if (serversToWrap.length > 0) {
     console.log(chalk.bold('The following existing entries will be modified:\n'));
@@ -2334,18 +2866,19 @@ export async function setupWindsurf(): Promise<void> {
     console.log('');
     const proceed = await confirm({ message: 'Wrap these MCP servers?', default: true });
     if (proceed) {
-      for (const { name, upstream } of serversToWrap) {
-        servers[name] = {
-          ...servers[name],
-          command: 'node9',
-          args: mcpWrapArgs(upstream),
-        };
-      }
+      wrapMcpServers(
+        servers,
+        serversToWrap.map((w) => w.name)
+      );
       mcpConfig.mcpServers = servers;
       writeJson(mcpPath, mcpConfig);
       console.log(chalk.green(`\n  ✅ ${serversToWrap.length} MCP server(s) wrapped`));
       anythingChanged = true;
     } else {
+      settleWrap(
+        mcpPath,
+        serversToWrap.map((w) => w.name)
+      );
       console.log(chalk.yellow('  Skipped MCP server wrapping.'));
     }
     console.log('');
@@ -2359,17 +2892,7 @@ export async function setupWindsurf(): Promise<void> {
   );
   console.log('');
 
-  if (!anythingChanged && serversToWrap.length === 0) {
-    console.log(chalk.blue('ℹ️  Node9 is already fully configured for Windsurf.'));
-    printDaemonTip();
-    return;
-  }
-
-  if (anythingChanged) {
-    console.log(chalk.green.bold('🛡️  Node9 is now protecting Windsurf via MCP proxy!'));
-    console.log(chalk.gray('    Restart Windsurf for changes to take effect.'));
-    printDaemonTip();
-  }
+  printMcpOnlyOutcome('Windsurf', servers, anythingChanged);
 }
 
 export function teardownWindsurf(): void {
@@ -2392,24 +2915,9 @@ export function teardownWindsurf(): void {
     );
   }
 
-  for (const [name, server] of Object.entries(mcpConfig.mcpServers)) {
-    const args = server.args as string[] | undefined;
-    if (
-      server.command === 'node9' &&
-      Array.isArray(args) &&
-      isMcpWrapSubcommand(args[0]) &&
-      args[1] === '--upstream' &&
-      typeof args[2] === 'string'
-    ) {
-      const [originalCmd, ...originalArgs] = args[2].split(' ');
-      mcpConfig.mcpServers[name] = {
-        ...server,
-        command: originalCmd,
-        args: originalArgs.length ? originalArgs : undefined,
-      };
-      changed = true;
-    }
-  }
+  const unwrapped = unwrapMcpServers(mcpConfig.mcpServers);
+  if (unwrapped.unwrapped.length > 0) changed = true;
+  printUnreadableWraps(unwrapped.unreadable, '~/.codeium/windsurf/mcp_config.json');
 
   if (changed) {
     writeJson(mcpPath, mcpConfig);
@@ -2424,7 +2932,8 @@ export function teardownWindsurf(): void {
 // ── VSCode (GitHub Copilot) ───────────────────────────────────────────────────
 // Config: ~/.vscode/mcp.json  (VS Code 1.99+, requires GitHub Copilot extension)
 // Format: { servers: { name: { type: "stdio", command, args } } }
-// Note: VSCode does not support pre-execution hooks — MCP only.
+// Hooks: VS Code's Copilot agent runs ~/.copilot/hooks (wireCopilotHooks), so
+// every agent tool call reaches node9; the MCP servers are wrapped as well.
 
 interface VSCodeMcpServer {
   type?: string;
@@ -2439,25 +2948,17 @@ interface VSCodeMcpConfig {
   [key: string]: unknown;
 }
 
-function hasNode9McpServerVSCode(servers: Record<string, VSCodeMcpServer>): boolean {
-  const entry = servers['node9'];
-  return (
-    !!entry &&
-    entry.command === 'node9' &&
-    Array.isArray(entry.args) &&
-    entry.args[0] === 'mcp-server'
-  );
-}
-
 export async function setupVSCode(): Promise<void> {
   seedMcpPinsIfMissing(); // #179
   const homeDir = os.homedir();
   const mcpPath = path.join(homeDir, '.vscode', 'mcp.json');
 
-  const mcpConfig = readJson<VSCodeMcpConfig>(mcpPath) ?? {};
+  const mcpConfig = readJsonToChange<VSCodeMcpConfig>(mcpPath) ?? {};
   const servers = mcpConfig.servers ?? {};
 
-  let anythingChanged = false;
+  // VS Code's Copilot agent runs the hooks in ~/.copilot/hooks: every tool
+  // call reaches node9, not only the MCP ones.
+  let anythingChanged = wireCopilotHooks(homeDir);
 
   // Also repair any wrap left behind with the invalid `mcp` subcommand. VS Code
   // keeps its own entry shape and its own presence check, which is why this
@@ -2467,10 +2968,10 @@ export async function setupVSCode(): Promise<void> {
   const repairedMcpWraps = repairLegacyMcpWraps(
     servers as unknown as Record<string, { command?: string; args?: unknown }>
   );
-  const addNode9McpServer = !hasNode9McpServerVSCode(servers);
+  const addNode9McpServer = !hasNode9McpServer(servers);
   if (addNode9McpServer || repairedMcpWraps.length > 0) {
     if (addNode9McpServer) {
-      servers['node9'] = { type: 'stdio', command: 'node9', args: ['mcp-server'] };
+      servers['node9'] = { type: 'stdio', ...node9SelfEntry() };
     }
     mcpConfig.servers = servers;
     writeJson(mcpPath, mcpConfig);
@@ -2488,11 +2989,7 @@ export async function setupVSCode(): Promise<void> {
   }
 
   // Wrap existing non-node9 MCP servers
-  const serversToWrap: Array<{ name: string; upstream: string }> = [];
-  for (const [name, server] of Object.entries(servers)) {
-    if (!server.command || server.command === 'node9') continue;
-    serversToWrap.push({ name, upstream: [server.command, ...(server.args ?? [])].join(' ') });
-  }
+  const serversToWrap = mcpWrapCandidates(servers);
 
   if (serversToWrap.length > 0) {
     console.log(chalk.bold('The following existing entries will be modified:\n'));
@@ -2507,19 +3004,20 @@ export async function setupVSCode(): Promise<void> {
     console.log('');
     const proceed = await confirm({ message: 'Wrap these MCP servers?', default: true });
     if (proceed) {
-      for (const { name, upstream } of serversToWrap) {
-        servers[name] = {
-          ...servers[name],
-          type: 'stdio',
-          command: 'node9',
-          args: mcpWrapArgs(upstream),
-        };
-      }
+      wrapMcpServers(
+        servers,
+        serversToWrap.map((w) => w.name),
+        { type: 'stdio' }
+      );
       mcpConfig.servers = servers;
       writeJson(mcpPath, mcpConfig);
       console.log(chalk.green(`\n  ✅ ${serversToWrap.length} MCP server(s) wrapped`));
       anythingChanged = true;
     } else {
+      settleWrap(
+        mcpPath,
+        serversToWrap.map((w) => w.name)
+      );
       console.log(chalk.yellow('  Skipped MCP server wrapping.'));
     }
     console.log('');
@@ -2527,8 +3025,8 @@ export async function setupVSCode(): Promise<void> {
 
   console.log(
     chalk.yellow(
-      '  ⚠️  Note: VSCode MCP support requires the GitHub Copilot extension (v1.99+).\n' +
-        '     Pre-execution hooks are not supported — MCP proxy wrapping only.'
+      '  ⚠️  Note: node9 checks the GitHub Copilot agent in VS Code (agent hooks, VS Code 1.139+).\n' +
+        '     Other AI extensions in VS Code are not covered by these hooks.'
     )
   );
   console.log('');
@@ -2540,7 +3038,11 @@ export async function setupVSCode(): Promise<void> {
   }
 
   if (anythingChanged) {
-    console.log(chalk.green.bold('🛡️  Node9 is now protecting VSCode via MCP proxy!'));
+    console.log(
+      chalk.green.bold(
+        "🛡️  Node9 is now protecting VS Code's Copilot agent: every tool call is checked."
+      )
+    );
     console.log(chalk.gray('    Restart VSCode for changes to take effect.'));
     printDaemonTip();
   }
@@ -2558,31 +3060,14 @@ export function teardownVSCode(): void {
 
   let changed = false;
 
-  if (hasNode9McpServerVSCode(mcpConfig.servers)) {
-    delete mcpConfig.servers['node9'];
+  if (removeNode9McpServer(mcpConfig.servers)) {
     changed = true;
     console.log(chalk.green('  ✅ Removed node9 MCP server entry from ~/.vscode/mcp.json'));
   }
 
-  for (const [name, server] of Object.entries(mcpConfig.servers)) {
-    const args = server.args as string[] | undefined;
-    if (
-      server.command === 'node9' &&
-      Array.isArray(args) &&
-      isMcpWrapSubcommand(args[0]) &&
-      args[1] === '--upstream' &&
-      typeof args[2] === 'string'
-    ) {
-      const [originalCmd, ...originalArgs] = args[2].split(' ');
-      mcpConfig.servers[name] = {
-        ...server,
-        type: 'stdio',
-        command: originalCmd,
-        args: originalArgs.length ? originalArgs : undefined,
-      };
-      changed = true;
-    }
-  }
+  const unwrapped = unwrapMcpServers(mcpConfig.servers, { type: 'stdio' });
+  if (unwrapped.unwrapped.length > 0) changed = true;
+  printUnreadableWraps(unwrapped.unreadable, '~/.vscode/mcp.json');
 
   if (changed) {
     writeJson(mcpPath, mcpConfig);
@@ -2606,7 +3091,7 @@ export async function setupClaudeDesktop(): Promise<void> {
     return;
   }
 
-  const config = readJson<ClaudeConfig>(configPath) ?? {};
+  const config = readJsonToChange<ClaudeConfig>(configPath) ?? {};
   const servers = config.mcpServers ?? {};
 
   let anythingChanged = false;
@@ -2620,7 +3105,7 @@ export async function setupClaudeDesktop(): Promise<void> {
   );
   const addNode9McpServer = !hasNode9McpServer(servers);
   if (addNode9McpServer || repairedMcpWraps.length > 0) {
-    if (addNode9McpServer) servers['node9'] = NODE9_MCP_SERVER_ENTRY;
+    if (addNode9McpServer) servers['node9'] = node9SelfEntry();
     config.mcpServers = servers;
     writeJson(configPath, config);
     if (addNode9McpServer) {
@@ -2636,11 +3121,7 @@ export async function setupClaudeDesktop(): Promise<void> {
     anythingChanged = true;
   }
 
-  const serversToWrap: Array<{ name: string; upstream: string }> = [];
-  for (const [name, server] of Object.entries(servers)) {
-    if (!server.command || server.command === 'node9') continue;
-    serversToWrap.push({ name, upstream: [server.command, ...(server.args ?? [])].join(' ') });
-  }
+  const serversToWrap = mcpWrapCandidates(servers);
 
   if (serversToWrap.length > 0) {
     console.log(chalk.bold('The following existing entries will be modified:\n'));
@@ -2655,18 +3136,19 @@ export async function setupClaudeDesktop(): Promise<void> {
     console.log('');
     const proceed = await confirm({ message: 'Wrap these MCP servers?', default: true });
     if (proceed) {
-      for (const { name, upstream } of serversToWrap) {
-        servers[name] = {
-          ...servers[name],
-          command: 'node9',
-          args: mcpWrapArgs(upstream),
-        };
-      }
+      wrapMcpServers(
+        servers,
+        serversToWrap.map((w) => w.name)
+      );
       config.mcpServers = servers;
       writeJson(configPath, config);
       console.log(chalk.green(`\n  ✅ ${serversToWrap.length} MCP server(s) wrapped`));
       anythingChanged = true;
     } else {
+      settleWrap(
+        configPath,
+        serversToWrap.map((w) => w.name)
+      );
       console.log(chalk.yellow('  Skipped MCP server wrapping.'));
     }
     console.log('');
@@ -2680,17 +3162,7 @@ export async function setupClaudeDesktop(): Promise<void> {
   );
   console.log('');
 
-  if (!anythingChanged && serversToWrap.length === 0) {
-    console.log(chalk.blue('ℹ️  Node9 is already fully configured for Claude Desktop.'));
-    printDaemonTip();
-    return;
-  }
-
-  if (anythingChanged) {
-    console.log(chalk.green.bold('🛡️  Node9 is now protecting Claude Desktop via MCP proxy!'));
-    console.log(chalk.gray('    Restart Claude Desktop for changes to take effect.'));
-    printDaemonTip();
-  }
+  printMcpOnlyOutcome('Claude Desktop', servers, anythingChanged);
 }
 
 export function teardownClaudeDesktop(): void {
@@ -2713,24 +3185,9 @@ export function teardownClaudeDesktop(): void {
     console.log(chalk.green(`  ✅ Removed node9 MCP server entry from ${configPath}`));
   }
 
-  for (const [name, server] of Object.entries(config.mcpServers)) {
-    const args = server.args as string[] | undefined;
-    if (
-      server.command === 'node9' &&
-      Array.isArray(args) &&
-      isMcpWrapSubcommand(args[0]) &&
-      args[1] === '--upstream' &&
-      typeof args[2] === 'string'
-    ) {
-      const [originalCmd, ...originalArgs] = args[2].split(' ');
-      config.mcpServers[name] = {
-        ...server,
-        command: originalCmd,
-        args: originalArgs.length ? originalArgs : undefined,
-      };
-      changed = true;
-    }
-  }
+  const unwrapped = unwrapMcpServers(config.mcpServers);
+  if (unwrapped.unwrapped.length > 0) changed = true;
+  printUnreadableWraps(unwrapped.unreadable, 'Claude Desktop config');
 
   if (changed) {
     writeJson(configPath, config);
@@ -2782,27 +3239,6 @@ interface OpencodeConfig {
 }
 
 /**
- * Resolves the argv prefix used to invoke the node9 CLI from a child
- * process. Two production shapes mirroring fullPathCommand's logic:
- *
- *   - Global npm install: argv[1] is a self-contained bin wrapper
- *     (no .js suffix). spawnSync that path directly.
- *
- *   - Dev / npm-link: argv[1] is the cli.js file with a #!/usr/bin/env
- *     node shebang. Invoke via the current node executable + cli.js.
- *
- * Under NODE9_TESTING=1 the resolution collapses to the bare ['node9']
- * form so unit tests don't depend on the local filesystem layout.
- */
-function node9ArgvForShim(): string[] {
-  if (process.env.NODE9_TESTING === '1') return ['node9'];
-  const nodeExec = process.execPath;
-  const cliScript = process.argv[1];
-  if (cliScript && cliScript.endsWith('.js')) return [nodeExec, cliScript];
-  return [cliScript];
-}
-
-/**
  * Reads the current node9 version from the installed package.json.
  * Embedded as a constant in the shim so subsequent `node9 init` runs
  * can self-heal mismatched shims. Also consumed by the init telemetry
@@ -2845,7 +3281,7 @@ export async function setupOpencode(): Promise<void> {
   }
 
   const shimContent = renderOpencodeShim({
-    node9Argv: node9ArgvForShim(),
+    node9Argv: node9Argv('hook'),
     version: node9Version(),
   });
 
@@ -2862,13 +3298,16 @@ export async function setupOpencode(): Promise<void> {
     }
   })();
   if (existingShim !== shimContent) {
+    backupBeforeUnattendedWrite(pluginPath);
     fs.writeFileSync(pluginPath, shimContent);
     pluginChanged = true;
     if (existingShim) {
       console.log(chalk.yellow('  🔧 Opencode plugin shim updated to current version'));
     } else {
       console.log(
-        chalk.green('  ✅ Opencode plugin installed → tool.execute.before / after, chat.message')
+        chalk.green(
+          '  ✅ Opencode plugin installed → pre/post tool hooks + prompt check (OpenCode 1.x and 2.x)'
+        )
       );
     }
   }
@@ -2877,12 +3316,15 @@ export async function setupOpencode(): Promise<void> {
   // ships with; comments-preserving .jsonc support is out of scope for
   // this first cut — Opencode merges .json + .jsonc at load time, so a
   // user with a .jsonc keeps it untouched and our .json sits alongside.
-  const config = readJson<OpencodeConfig>(configPath) ?? {};
+  const config = readJsonToChange<OpencodeConfig>(configPath) ?? {};
   const mcp = config.mcp ?? {};
   let configChanged = false;
 
   // Build the canonical mcp.node9 entry. command[] is [...argv, 'mcp-server'].
-  const desiredCommand = [...node9ArgvForShim(), 'mcp-server'];
+  // POSIX: the launcher, like every other agent's entry. Windows keeps
+  // node + cli.js, which starts there today.
+  const node9Launch = process.platform === 'win32' ? node9Argv('hook') : mcpLauncherArgv();
+  const desiredCommand = [...node9Launch, 'mcp-server'];
   const desiredEntry: OpencodeMcpEntry = {
     type: 'local',
     command: desiredCommand,
@@ -3008,7 +3450,7 @@ export async function setupPi(): Promise<void> {
   }
 
   const shimContent = renderPiShim({
-    node9Argv: node9ArgvForShim(),
+    node9Argv: node9Argv('hook'),
     version: node9Version(),
   });
 
@@ -3029,6 +3471,7 @@ export async function setupPi(): Promise<void> {
     return;
   }
 
+  backupBeforeUnattendedWrite(extensionPath);
   fs.writeFileSync(extensionPath, shimContent);
   if (existingShim) {
     console.log(chalk.yellow('  🔧 Pi extension shim updated to current version'));
@@ -3370,184 +3813,3 @@ export type AgentName =
   | 'opencode'
   | 'pi'
   | 'hermes';
-
-export interface AgentStatus {
-  name: AgentName;
-  label: string;
-  installed: boolean;
-  wired: boolean;
-  mode: 'hooks' | 'mcp' | null; // null when not installed
-}
-
-export function getAgentsStatus(homeDir: string = os.homedir()): AgentStatus[] {
-  const detected = detectAgents(homeDir);
-
-  const claudeWired = (() => {
-    const settings = readJson<ClaudeSettings>(path.join(homeDir, '.claude', 'settings.json'));
-    return !!settings?.hooks?.PreToolUse?.some((m) => m.hooks.some((h) => isNode9Hook(h.command)));
-  })();
-
-  const geminiWired = (() => {
-    const settings = readJson<GeminiSettings>(path.join(homeDir, '.gemini', 'settings.json'));
-    return !!settings?.hooks?.BeforeTool?.some((m) => m.hooks.some((h) => isNode9Hook(h.command)));
-  })();
-
-  const antigravityWired = (() => {
-    const hooksFile = readJson<AntigravityHooksFile>(
-      path.join(homeDir, '.gemini', 'config', 'hooks.json')
-    );
-    return !!hooksFile?.hooks?.PreToolUse?.some((m) => m.hooks.some((h) => isNode9Hook(h.command)));
-  })();
-
-  const copilotWired = (() => {
-    const hooksFile = readJson<CopilotHooksFile>(
-      path.join(homeDir, '.copilot', 'hooks', 'node9.json')
-    );
-    return !!hooksFile?.hooks?.PreToolUse?.some((h) => isNode9Hook(h.command));
-  })();
-
-  const cursorWired = (() => {
-    const cfg = readJson<CursorMcpConfig>(path.join(homeDir, '.cursor', 'mcp.json'));
-    return !!(cfg?.mcpServers && hasNode9McpServer(cfg.mcpServers));
-  })();
-
-  const codexWired = (() => {
-    const cfg = readToml<CodexConfig>(path.join(homeDir, '.codex', 'config.toml'));
-    return !!(cfg?.mcp_servers && hasNode9McpServer(cfg.mcp_servers));
-  })();
-
-  const windsurfWired = (() => {
-    const cfg = readJson<WindsurfMcpConfig>(
-      path.join(homeDir, '.codeium', 'windsurf', 'mcp_config.json')
-    );
-    return !!(cfg?.mcpServers && hasNode9McpServer(cfg.mcpServers));
-  })();
-
-  const vscodeWired = (() => {
-    const cfg = readJson<VSCodeMcpConfig>(path.join(homeDir, '.vscode', 'mcp.json'));
-    return !!(cfg?.servers && hasNode9McpServerVSCode(cfg.servers));
-  })();
-
-  return [
-    {
-      name: 'claude',
-      label: 'Claude Code',
-      installed: detected.claude,
-      wired: claudeWired,
-      mode: detected.claude ? 'hooks' : null,
-    },
-    {
-      name: 'gemini',
-      label: 'Gemini CLI',
-      installed: detected.gemini,
-      wired: geminiWired,
-      mode: detected.gemini ? 'hooks' : null,
-    },
-    {
-      name: 'antigravity',
-      label: 'Antigravity',
-      installed: detected.antigravity,
-      wired: antigravityWired,
-      mode: detected.antigravity ? 'hooks' : null,
-    },
-    {
-      name: 'copilot',
-      label: 'GitHub Copilot',
-      installed: detected.copilot,
-      wired: copilotWired,
-      mode: detected.copilot ? 'hooks' : null,
-    },
-    {
-      name: 'cursor',
-      label: 'Cursor',
-      installed: detected.cursor,
-      wired: cursorWired,
-      mode: detected.cursor ? 'mcp' : null,
-    },
-    {
-      name: 'windsurf',
-      label: 'Windsurf',
-      installed: detected.windsurf,
-      wired: windsurfWired,
-      mode: detected.windsurf ? 'mcp' : null,
-    },
-    {
-      name: 'vscode',
-      label: 'VSCode',
-      installed: detected.vscode,
-      wired: vscodeWired,
-      mode: detected.vscode ? 'mcp' : null,
-    },
-    {
-      name: 'codex',
-      label: 'Codex',
-      installed: detected.codex,
-      wired: codexWired,
-      mode: detected.codex ? 'mcp' : null,
-    },
-    {
-      name: 'claudeDesktop',
-      label: 'Claude Desktop',
-      installed: detected.claudeDesktop,
-      wired: (() => {
-        const cfgPath = claudeDesktopConfigPath(homeDir);
-        if (!cfgPath) return false;
-        const cfg = readJson<ClaudeConfig>(cfgPath);
-        return !!(cfg?.mcpServers && hasNode9McpServer(cfg.mcpServers));
-      })(),
-      mode: detected.claudeDesktop ? 'mcp' : null,
-    },
-    {
-      name: 'opencode',
-      label: 'Opencode',
-      installed: detected.opencode,
-      wired: (() => {
-        // Wired = plugin shim present OR mcp.node9 entry present. We
-        // accept either signal because the user might delete one and
-        // keep the other; the protection level differs (hooks-only vs
-        // MCP-only) but "wired" is binary.
-        const pluginPath = path.join(
-          homeDir,
-          '.config',
-          'opencode',
-          'plugins',
-          OPENCODE_PLUGIN_NAME
-        );
-        if (fs.existsSync(pluginPath)) return true;
-        const cfg = readJson<OpencodeConfig>(
-          path.join(homeDir, '.config', 'opencode', 'opencode.json')
-        );
-        return !!cfg?.mcp?.['node9'];
-      })(),
-      mode: detected.opencode ? 'hooks' : null,
-    },
-    {
-      name: 'pi',
-      label: 'Pi',
-      installed: detected.pi,
-      // Pi has no MCP path — only the extension file. "wired" is a
-      // simple existence check on the canonical install location.
-      wired: fs.existsSync(path.join(homeDir, '.pi', 'agent', 'extensions', PI_EXTENSION_NAME)),
-      mode: detected.pi ? 'hooks' : null,
-    },
-    {
-      name: 'hermes',
-      label: 'Hermes Agent',
-      installed: detected.hermes,
-      // Wired = node9 hook entry exists in the parsed config.yaml.
-      // Reading the YAML cheaply via yaml.parse — we don't need the
-      // Document API for a boolean status check.
-      wired: (() => {
-        try {
-          const raw = fs.readFileSync(hermesConfigPath(homeDir), 'utf-8');
-          const cfg = yaml.parse(raw) as { hooks?: Record<string, HermesHookEntry[]> } | null;
-          const pre = cfg?.hooks?.['pre_tool_call'] ?? [];
-          return pre.some((e) => typeof e?.command === 'string' && isNode9Hook(e.command));
-        } catch {
-          return false;
-        }
-      })(),
-      mode: detected.hermes ? 'hooks' : null,
-    },
-  ];
-}

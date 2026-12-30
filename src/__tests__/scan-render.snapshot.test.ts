@@ -83,8 +83,10 @@ function emptySummary(overrides: Partial<ScanSummary> = {}): ScanSummary {
       totalCostUSD: 0,
       firstDate: null,
       lastDate: null,
+      mcpCalls: 0,
+      mcpByServer: {},
     },
-    byVerdict: { blocked: 0, supervised: 0, leaks: 0, canaries: 0, loops: 0 },
+    byVerdict: { blocked: 0, supervised: 0, leaks: 0, canaries: 0, loops: 0, loggedOnly: 0 },
     byAgent: [],
     sections: [],
     leaks: [],
@@ -192,8 +194,10 @@ function richFixture(): CompactInput {
       totalCostUSD: 9025.15,
       firstDate: '2026-04-06T00:00:00Z',
       lastDate: '2026-05-07T00:00:00Z',
+      mcpCalls: 0,
+      mcpByServer: {},
     },
-    byVerdict: { blocked: 8, supervised: 56, leaks: 4, canaries: 0, loops: 289 },
+    byVerdict: { blocked: 8, supervised: 56, leaks: 4, canaries: 0, loops: 289, loggedOnly: 0 },
     sections: [
       {
         id: 'user',
@@ -356,6 +360,8 @@ function cleanFixture(): CompactInput {
       totalCostUSD: 1.5,
       firstDate: '2026-05-01T00:00:00Z',
       lastDate: '2026-05-07T00:00:00Z',
+      mcpCalls: 0,
+      mcpByServer: {},
     },
   });
   return {
@@ -449,8 +455,10 @@ function panelFixture(): CompactInput {
       totalCostUSD: 14_500,
       firstDate: '2026-02-12T00:00:00Z',
       lastDate: '2026-05-12T00:00:00Z',
+      mcpCalls: 0,
+      mcpByServer: {},
     },
-    byVerdict: { blocked: 2, supervised: 36, leaks: 2, canaries: 0, loops: 1 },
+    byVerdict: { blocked: 2, supervised: 36, leaks: 2, canaries: 0, loops: 1, loggedOnly: 0 },
     sections: [
       {
         id: 'default',
@@ -670,12 +678,43 @@ describe('renderScanScorecardInk — output snapshots', () => {
   });
 });
 
+describe('renderScanScorecardInk — prints the report once', () => {
+  // Regression: on a TTY shorter than the report, Ink's render() + unmount()
+  // redrew the full frame on unmount, so the report reached stdout twice.
+  it('a report taller than the terminal is written exactly once', async () => {
+    const stdout = process.stdout as NodeJS.WriteStream & { rows?: number };
+    const orig = { columns: stdout.columns, rows: stdout.rows, isTTY: stdout.isTTY };
+    const set = (key: 'columns' | 'rows' | 'isTTY', value: unknown) =>
+      Object.defineProperty(stdout, key, { value, configurable: true, writable: true });
+    set('columns', 90);
+    set('rows', 12);
+    set('isTTY', true);
+    const chunks: string[] = [];
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation((chunk: unknown) => {
+      chunks.push(String(chunk));
+      return true;
+    });
+    try {
+      const { renderScanScorecardInk } = await import('../cli/render/ink/StaticScorecard.js');
+      renderScanScorecardInk(panelFixture(), 'last 90 days');
+    } finally {
+      spy.mockRestore();
+      set('columns', orig.columns);
+      set('rows', orig.rows);
+      set('isTTY', orig.isTTY);
+    }
+    const out = stripTerminalEscapes(chunks.join(''));
+    expect(out.split('node9 dashboard').length - 1).toBe(1);
+    expect(out).toContain('Recommended action');
+    expect(out.split('\n').length).toBeGreaterThan(12);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // N6 — state-aware phrasing. Same fixture, enabledShields injected: the
-// renderers must stop recommending what is already enforcing, flip origin
-// tags to ✓, and move enabled zero-hit shields off the "install
-// proactively" pitch. The un-injected snapshots above are the S1 guard:
-// pre-install output must not change.
+// renderers must not recommend what is already enforcing, and must not list
+// an enabled shield as an option. The un-injected snapshots above pin the
+// not-installed shape.
 // ---------------------------------------------------------------------------
 
 describe('N6 — state-aware phrasing (enabledShields injected)', () => {
@@ -685,22 +724,22 @@ describe('N6 — state-aware phrasing (enabledShields injected)', () => {
   const withState = (): CompactInput => ({
     ...panelFixture(),
     enabledShields: ['postgres', 'project-jail'],
+    isWired: true,
   });
 
-  it('chalk panel: an enabled shield is never recommended, tags flip to ✓', () => {
+  it('chalk panel: an enabled shield is never recommended', () => {
     renderPanelScorecard(withState(), NOW);
     const out = captureOutput();
     // S2 — the founder's bug: CTA for an enabled shield.
     expect(out).not.toContain('shield enable project-jail');
     expect(out).toContain('✓ enabled');
-    expect(out).toContain('✓ recommended shields are enabled');
-    // S2 — origin tags follow the same state.
-    expect(out).toContain('✓ shield:project-jail');
-    expect(out).not.toContain('needs shield:project-jail');
-    // S4 — enabled zero-hit shield moves off the upsell line.
+    expect(out).not.toContain('needs shield');
+    expect(out).not.toContain('npm install');
+    // S4 — a shield that is on is never listed as an option.
     expect(out).toContain('✓ active: postgres');
-    const proactive = out.split('\n').filter((l) => l.includes('·') && l.includes('redis'));
-    for (const line of proactive) expect(line).not.toContain('postgres');
+    const optional = out.split('\n').filter((l) => l.includes('·') && l.includes('redis'));
+    expect(optional.length).toBeGreaterThan(0);
+    for (const line of optional) expect(line).not.toContain('postgres');
     expect(out).toMatchSnapshot();
   });
 
@@ -721,12 +760,8 @@ describe('N6 — state-aware phrasing (enabledShields injected)', () => {
       const out = stripTerminalEscapes(lastFrame() ?? '');
       expect(out).not.toContain('shield enable project-jail');
       expect(out).toContain('✓ enabled');
-      // Ink truncates the origin column (`✓ shield:projec…`), so both the
-      // positive AND the negative assertion must use truncation-surviving
-      // prefixes — `not.toContain('needs shield:project-jail')` would pass
-      // vacuously against a truncated tag (a false witness).
-      expect(out).toContain('✓ shield:proje');
-      expect(out).not.toContain('needs shield:pr');
+      expect(out).not.toContain('needs shield');
+      expect(out).not.toContain('npm install');
       expect(out).toContain('✓ active: postgres');
       expect(out).toMatchSnapshot();
     } finally {

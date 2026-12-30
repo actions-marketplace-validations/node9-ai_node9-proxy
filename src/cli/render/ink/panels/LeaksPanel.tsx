@@ -1,7 +1,8 @@
 // src/cli/render/ink/panels/LeaksPanel.tsx
 //
-// First panel under the "Critical" band. Lists the top-N credential
-// leaks found in agent history with relative-date framing.
+// First panel under the "Critical" band. Lists the top-N secrets found in
+// agent history (a prompt, a tool call, a tool result) with relative-date
+// framing. The title says where they were seen, which is all the scan knows.
 //
 // Returns null entirely when there are no leaks — the design decision
 // is to hide empty bands rather than show "0 leaks" placeholders.
@@ -14,6 +15,7 @@ import { Box, Text } from 'ink';
 
 import type { ScanSummary } from '../../../../scan-summary.js';
 import { relativeDate } from '../../scan-derive.js';
+import { leakLabel, leakSample } from '../../plain-checks.js';
 import { topOf } from './title-count.js';
 
 interface Props {
@@ -38,25 +40,25 @@ export function LeaksPanel({ summary, width, now = new Date() }: Props): React.R
   return (
     <Box borderStyle="round" borderColor="red" paddingX={1} flexDirection="column" width={width}>
       <Text bold color="red">
-        CREDENTIAL LEAKS
+        SECRETS IN AGENT HISTORY
         <Text dimColor>{topOf(Math.min(leaks.length, ROW_LIMIT), leaks.length)}</Text>
       </Text>
 
       {leaks.slice(0, ROW_LIMIT).map((leak, i) => (
-        <Box key={i}>
-          <Box width={5}>
-            <Text dimColor>{relativeDate(leak.timestamp, now).padStart(4)}</Text>
+        <Box key={i} flexDirection="column">
+          <Box>
+            <Box flexGrow={1} paddingRight={1}>
+              <Text color="red" bold wrap="truncate-end">
+                {leakLabel(leak.patternName)}
+              </Text>
+            </Box>
+            <Box flexShrink={0}>
+              <Text dimColor>{relativeDate(leak.timestamp, now)}</Text>
+            </Box>
           </Box>
-          <Box width={16}>
-            <Text color="red" bold wrap="truncate-end">
-              {leak.patternName}
-            </Text>
-          </Box>
-          <Box width={15}>
-            <Text dimColor wrap="truncate-end">{`[${leak.toolName}]`}</Text>
-          </Box>
+          {/* The sample is masked by the detector (for a file, its path). */}
           <Text dimColor wrap="truncate-end">
-            {leak.agent}
+            {`  ${[leakSample(leak.redactedSample), `${leak.agent}, ${leak.toolName}`].filter(Boolean).join('  ')}`}
           </Text>
         </Box>
       ))}
@@ -64,19 +66,9 @@ export function LeaksPanel({ summary, width, now = new Date() }: Props): React.R
       {/* No `… +N more` row — the subset signal lives in the panel
        *  title (`· top 4 of N`) so the panel stays one row tighter.
        *  The severity band above carries the total as well. */}
-      <Box>
-        <Text dimColor>{'→ '}</Text>
-        <Text bold color="cyan">
-          DLP
-        </Text>
-        <Text dimColor>{' · '}</Text>
-        <Text bold color="cyan">
-          node9 mask
-        </Text>
-        <Text dimColor wrap="truncate-end">
-          {' (runtime + cleanup)'}
-        </Text>
-      </Box>
+      <Text dimColor wrap="truncate-end">
+        {'→ node9 mask removes them from history'}
+      </Text>
     </Box>
   );
 }

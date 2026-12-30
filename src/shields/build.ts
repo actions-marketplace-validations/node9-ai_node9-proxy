@@ -38,8 +38,8 @@ const SEP = '[/\\\\]';
  * Returns '' for a path with no usable tail (e.g. bare `~`).
  */
 export function pathToRegexFragment(rawPath: string): string {
-  const tail = rawPath
-    .trim()
+  const trimmed = rawPath.trim();
+  const tail = trimmed
     .replace(/^~[\\/]?/, '')
     .replace(/^\$\{?HOME\}?[\\/]?/, '')
     .replace(/^\/(?:home|Users)\/[^\\/]+[\\/]?/, '')
@@ -55,7 +55,22 @@ export function pathToRegexFragment(rawPath: string): string {
     .filter(Boolean)
     .map(escapeRegex);
   if (segments.length === 0) return '';
+  // node9Firewall#392: a jail given as an absolute path outside any home
+  // directory (`/bin`, `/etc`, `/opt/data`) is that directory, not its last
+  // segments anywhere: `./bin`, `src/bin/run` and the word `bin` in prose
+  // used to meet it. Such a jail anchors to a slash that no path character
+  // precedes, so only an absolute occurrence counts (quoted, assigned or
+  // bare). A home jail keeps the tail match, since `~/.aws` and
+  // `/home/u/.aws` must denote the same jail; a drive path keeps it too.
+  if (isAbsoluteOutsideHome(trimmed)) {
+    return `(^|[^A-Za-z0-9_.~\\/-])/${segments.join(SEP)}(${B}|$)`;
+  }
   return `(^|${B})${segments.join(SEP)}(${B}|$)`;
+}
+
+/** A POSIX absolute path that is not under a home directory. */
+function isAbsoluteOutsideHome(p: string): boolean {
+  return p.startsWith('/') && !/^\/(?:home|Users|root)(?:\/|$)/.test(p);
 }
 
 /** Block/review an entire tool by name (empty conditions = match-all). */
@@ -104,10 +119,12 @@ export function pathRules(rawPath: string, verdict: Verdict, reason?: string): S
   const why = reason ?? `Accessing ${rawPath} is restricted by this shield`;
   const s = slug(rawPath);
   return [
+    // `reading: 'access'`: a script's interpreter line and the program a
+    // command runs are not reads of the jailed path (node9Firewall#385).
     {
       name: `${verdict}-path-${s}-bash`,
       tool: 'bash',
-      conditions: [{ field: 'command', op: 'matches', value }],
+      conditions: [{ field: 'command', op: 'matches', value, reading: 'access' }],
       verdict,
       reason: why,
     },
@@ -135,6 +152,36 @@ export function pathRules(rawPath: string, verdict: Verdict, reason?: string): S
       reason: why,
     },
   ];
+}
+
+const LEGACY_BASH_PATH_RULE = /^(?:block|review)-path-.+-bash$/;
+
+/**
+ * A shield file written before fw#385 carries the jail's bash path rule
+ * without `reading: 'access'`, so it would keep meeting `#!/usr/bin/env bash`
+ * until the user ran `node9 jail add` again. The loader passes every user
+ * shield through this: a rule of exactly the shape pathRules emits gets the
+ * reading; every other rule is returned as written.
+ */
+export function withAccessReading(def: ShieldDefinition): ShieldDefinition {
+  let changed = false;
+  const smartRules = def.smartRules.map((r) => {
+    const [c, ...rest] = r.conditions ?? [];
+    if (
+      rest.length > 0 ||
+      !c ||
+      r.tool !== 'bash' ||
+      !LEGACY_BASH_PATH_RULE.test(r.name ?? '') ||
+      c.field !== 'command' ||
+      c.op !== 'matches' ||
+      c.reading !== undefined
+    ) {
+      return r;
+    }
+    changed = true;
+    return { ...r, conditions: [{ ...c, reading: 'access' as const }] };
+  });
+  return changed ? { ...def, smartRules } : def;
 }
 
 export interface BuildShieldInput {

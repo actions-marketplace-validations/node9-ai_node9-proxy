@@ -370,6 +370,68 @@ describe('§K — keyed replace-mode: policy = DEFAULT_CONFIG ⊕ cloud only', (
       });
     });
 
+    it('K6c: local packageCheck off dropped — DEFAULT on (the org owns the protection)', () => {
+      keyed();
+      writeGlobal({ policy: { packageCheck: { enabled: false, allow: ['*'] } } });
+      expect(cfg().policy.packageCheck).toEqual({
+        enabled: true,
+        onMalicious: 'block',
+        newPackage: 'review',
+        maxAgeHours: 48,
+        installScript: 'review',
+        lookalike: 'review',
+        establishedAge: 'off',
+        onlineFallback: true,
+        allow: [],
+        internal: [],
+      });
+    });
+
+    it('K6d: cloud packageCheck applies verbatim, invalid fields keep the default', () => {
+      keyed();
+      mc({
+        packageCheck: {
+          enabled: true,
+          onMalicious: 'review',
+          newPackage: 'off',
+          installScript: 'maybe',
+          maxAgeHours: -1,
+          allow: ['@myorg/*', 7],
+          internal: ['@myorg/*', 'myorg-*', 7, ''],
+        },
+      });
+      expect(cfg().policy.packageCheck).toEqual({
+        enabled: true,
+        onMalicious: 'review',
+        newPackage: 'off',
+        maxAgeHours: 48,
+        installScript: 'review',
+        lookalike: 'review',
+        establishedAge: 'off',
+        onlineFallback: true,
+        allow: ['@myorg/*'],
+        // The org's list of its own packages, as its allow list: verbatim.
+        internal: ['@myorg/*', 'myorg-*'],
+      });
+    });
+
+    it('K6e: the 2.27.0 registrySignals:false column still turns both signals off', () => {
+      keyed();
+      mc({ packageCheck: { registrySignals: false } });
+      const pc = cfg().policy.packageCheck;
+      expect(pc.newPackage).toBe('off');
+      expect(pc.installScript).toBe('off');
+      expect(pc.lookalike).toBe('off');
+    });
+
+    it('K6f: an explicit new key beats the legacy boolean', () => {
+      keyed();
+      mc({ packageCheck: { registrySignals: false, installScript: 'review' } });
+      const pc = cfg().policy.packageCheck;
+      expect(pc.newPackage).toBe('off');
+      expect(pc.installScript).toBe('review');
+    });
+
     it('K7a: local loopDetection off dropped — DEFAULT on 5/120 (tightening direction)', () => {
       keyed();
       writeGlobal({ policy: { loopDetection: { enabled: false } } });

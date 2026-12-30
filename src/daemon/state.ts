@@ -2,20 +2,31 @@
 // Shared mutable state, types, utility functions, and SSE/broadcast for the daemon.
 // Imported by daemon/server.ts (routes) and daemon/index.ts (stopDaemon/daemonStatus).
 import http from 'http';
+import { writeLocalSetting } from '../config/write';
 import net from 'net';
 import fs from 'fs';
 import path from 'path';
+import {
+  chooseActivitySocketPath,
+  ensureActivitySocketDir,
+  isOwnStaleSocket,
+  removeOwnSocketDir,
+  windowsActivityPipeName,
+} from '../utils/activity-socket';
 import os from 'os';
 // `spawn` import removed — only consumer was openBrowser() (deleted).
 import { randomUUID } from 'crypto';
-import { RiskMetadata } from '../context-sniper';
 import { DAEMON_PORT, DAEMON_HOST } from '../auth/daemon';
-import type { ScanFinding } from '@node9/policy-engine';
+import { maskPersonalValue, scanArgumentSecrets, type ScanFinding } from '@node9/policy-engine';
 import { SuggestionTracker, type Suggestion } from './suggestion-tracker.js';
 import { TaintStore, SessionTaintStore } from './taint-store.js';
+import { SessionWriteStore } from './written-store.js';
+import { SessionExposureStore } from './exposure-store.js';
 import { sessionCounters } from './session-counters.js';
 import { sessionHistory } from './session-history.js';
 import { atomicWriteSync } from '../utils/atomic-write';
+import { persistentScope } from '../auth/state.js';
+import { CardStore, type Card } from './cards.js';
 export { sessionCounters, sessionHistory };
 export type { HudStatus } from './session-counters.js';
 
@@ -41,35 +52,9 @@ export interface AuditEntry {
   args: unknown;
   decision: string;
   source: string;
-}
-
-export type Decision = 'allow' | 'deny' | 'abandoned';
-
-export interface PendingEntry {
-  id: string;
-  toolName: string;
-  args: unknown;
-  riskMetadata?: RiskMetadata;
-  /** Recovery command to display in the tail/browser recovery menu (e.g. "npm test"). */
-  recoveryCommand?: string;
-  /**
-   * When true, the tail shows the card for context but does NOT enable keypress.
-   * Used for recovery menu entries where the tty menu in check.ts is the sole decision maker.
-   */
-  viewOnly?: boolean;
-  agent?: string;
-  mcpServer?: string;
-  timestamp: number;
-  slackDelegated: boolean;
-  timer: ReturnType<typeof setTimeout>;
-  waiter: ((d: Decision, reason?: string) => void) | null;
-  earlyDecision: Decision | null;
-  earlyReason?: string;
-  decisionSource?: string; // 'browser', 'terminal', or undefined (cloud/auto)
-  /** New fields for MCP discovery */
-  type?: 'tool-call' | 'mcp-discovery';
-  mcpTools?: Array<{ name: string; description?: string }>;
-  serverKey?: string;
+  decidedBy?: string;
+  channel?: string;
+  cardId?: string;
 }
 
 export interface SseClient {
@@ -78,14 +63,60 @@ export interface SseClient {
 }
 
 // ── Shared mutable state ──────────────────────────────────────────────────────
-export const pending = new Map<string, PendingEntry>();
 export const sseClients = new Set<SseClient>();
+
+/**
+ * Every approval card's one decision (src/daemon/cards.ts): the tail is told,
+ * the daemon's audit row is written with who decided, and a person's answer
+ * moves the insight count. Fires exactly once per card.
+ */
+function onCardDecided(card: Card): void {
+  const r = card.record!;
+  broadcast('remove', { id: card.id, decision: r.decision, decidedBy: r.decidedBy });
+  if (card.kind === 'discovery') return;
+  appendAuditLog({
+    toolName: card.request.toolName,
+    args: card.request.args,
+    decision:
+      r.decidedBy === 'timer'
+        ? 'auto-deny'
+        : r.standing === 'trust' && r.trustDuration
+          ? `trust:${r.trustDuration}`
+          : r.decision,
+    decidedBy: r.decidedBy,
+    ...(r.channel && { channel: r.channel }),
+    cardId: card.id,
+  });
+  if (r.decidedBy !== 'person') return;
+  const tool = card.request.toolName;
+  // An allow counts toward the "[a] creates a permanent rule" hint, except one
+  // that already set a standing decision on the tool (always allow, trust).
+  if (r.decision === 'allow' && r.standing !== 'always-allow' && r.standing !== 'trust') {
+    insightCounts.set(tool, (insightCounts.get(tool) ?? 0) + 1);
+    saveInsightCounts();
+  } else if (r.decision === 'deny') {
+    insightCounts.delete(tool);
+    saveInsightCounts();
+  }
+}
+
+/** The daemon's approval cards. The only place a card is decided. */
+export const cards = new CardStore({
+  onDecided: onCardDecided,
+  onWithdrawn: (card) => broadcast('remove', { id: card.id }),
+});
 export const suggestionTracker = new SuggestionTracker(3);
 export const suggestions = new Map<string, Suggestion>();
 export const taintStore = new TaintStore();
 /** Session-scoped taint (gap1): a session that just consumed flagged tool
  *  output; its next high-risk call is routed to review until the taint expires. */
 export const sessionTaintStore = new SessionTaintStore();
+/** Session exposure (fw#318): the session READ outside content; the next call
+ *  that sends is judged against what it read. Not a detection. */
+export const sessionExposureStore = new SessionExposureStore();
+/** Files an agent session wrote (fw#372 A3): a script run by path later is
+ *  judged from its content when it is one of them. */
+export const sessionWriteStore = new SessionWriteStore();
 /** Cumulative per-tool allow count for the 💡 insight line.
  *  Unlike suggestionTracker, this never resets after the suggestion threshold —
  *  only on deny. Used by all approval channels (terminal, browser, native popup).
@@ -151,6 +182,10 @@ export let daemonRejectionHandlerRegistered = false;
 export function markRejectionHandlerRegistered(): void {
   daemonRejectionHandlerRegistered = true;
 }
+export let daemonSignalHandlersRegistered = false;
+export function markSignalHandlersRegistered(): void {
+  daemonSignalHandlersRegistered = true;
+}
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 export const AUTO_DENY_MS = 120_000;
@@ -163,10 +198,23 @@ export const TRUST_DURATIONS: Record<string, number> = {
 // True when the daemon was launched automatically by the hook/smart-runner.
 export const autoStarted = process.env.NODE9_AUTO_STARTED === '1';
 
-const ACTIVITY_SOCKET_PATH =
-  process.platform === 'win32'
-    ? '\\\\.\\pipe\\node9-activity'
-    : path.join(os.tmpdir(), 'node9-activity.sock');
+// The flight-recorder socket: in a directory only this user can reach (a
+// random pipe name on Windows), chosen when the daemon starts and recorded in
+// daemon.pid for the hook (activity-socket-ownership design). Null: no usable
+// location, and the daemon runs without the socket (the hook uses HTTP).
+let ACTIVITY_SOCKET_PATH: string | null = null;
+
+/** The socket path this daemon bound (or will bind), for daemon.pid. */
+export function getActivitySocketPath(): string | null {
+  return ACTIVITY_SOCKET_PATH;
+}
+
+// Called when a rebind had to move the socket (its directory was gone and
+// could not be made again), so daemon.pid can name the new path.
+const activitySocketPathListeners: Array<() => void> = [];
+export function onActivitySocketPathChange(listener: () => void): void {
+  activitySocketPathListeners.push(listener);
+}
 
 // ── Flight Recorder ring buffer — replayed to new SSE clients on connect ──────
 export const ACTIVITY_RING_SIZE = 100;
@@ -202,29 +250,54 @@ export { atomicWriteSync };
 const SECRET_KEY_RE = /password|secret|token|key|apikey|credential|auth/i;
 
 export function redactArgs(value: unknown): unknown {
-  if (!value || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map(redactArgs);
-  // Null-prototype target: on a plain `{}`, assigning the key `__proto__` hits
-  // the inherited setter instead of creating an own property, so an argument by
-  // that name never reaches JSON.stringify and vanishes from the audit entry.
-  // Losing an audited field is the real risk here, not pollution — the value is
-  // per-object and stringify ignores the prototype. Args arrive via JSON.parse,
-  // which does give `__proto__` as an own key.
-  const result: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    result[k] = SECRET_KEY_RE.test(k) ? '[REDACTED]' : redactArgs(v);
-  }
-  return result;
+  if (scanArgumentSecrets(value)) return '[REDACTED]';
+  return redactArgFields(value);
 }
 
-export function appendAuditLog(data: { toolName: string; args: unknown; decision: string }): void {
+/** fw#318 review P1: IBANs, card and account numbers and email addresses are
+ *  masked in the row the daemon writes, as in every other audit row. The
+ *  masked copy goes through redactArgFields again for its null prototype. */
+function maskPersonalArgs(value: unknown): unknown {
+  return redactArgFields(maskPersonalValue(value));
+}
+
+function redactArgFields(value: unknown): unknown {
+  if (!value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(redactArgFields);
+  // Object.fromEntries defines each key as an own data property, so a key named
+  // `__proto__` stays an own property instead of hitting the inherited setter:
+  // an argument by that name still reaches JSON.stringify and the audit entry.
+  // The copy then gets a null prototype, so no argument key can ever resolve
+  // through Object.prototype. No computed-key assignment anywhere. Args arrive
+  // via JSON.parse, which does give `__proto__` as an own key.
+  const copy = Object.fromEntries(
+    Object.entries(value as Record<string, unknown>).map(([k, v]) => [
+      k,
+      SECRET_KEY_RE.test(k) ? '[REDACTED]' : redactArgFields(v),
+    ])
+  );
+  return Object.setPrototypeOf(copy, null) as Record<string, unknown>;
+}
+
+export function appendAuditLog(data: {
+  toolName: string;
+  args: unknown;
+  decision: string;
+  /** Who ended an approval card, and where (DecisionRecord). */
+  decidedBy?: string;
+  channel?: string;
+  cardId?: string;
+}): void {
   try {
     const entry: AuditEntry = {
       ts: new Date().toISOString(),
       tool: data.toolName,
-      args: redactArgs(data.args),
+      args: maskPersonalArgs(redactArgs(data.args)),
       decision: data.decision,
       source: 'daemon',
+      ...(data.decidedBy && { decidedBy: data.decidedBy }),
+      ...(data.channel && { channel: data.channel }),
+      ...(data.cardId && { cardId: data.cardId }),
     };
     const dir = path.dirname(AUDIT_LOG_FILE);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -258,15 +331,7 @@ export function hasStoredSlackKey(): boolean {
 }
 
 export function writeGlobalSetting(key: string, value: unknown): void {
-  let config: Record<string, unknown> = {};
-  try {
-    if (fs.existsSync(GLOBAL_CONFIG_FILE)) {
-      config = JSON.parse(fs.readFileSync(GLOBAL_CONFIG_FILE, 'utf-8')) as Record<string, unknown>;
-    }
-  } catch {}
-  if (!config.settings || typeof config.settings !== 'object') config.settings = {};
-  (config.settings as Record<string, unknown>)[key] = value;
-  atomicWriteSync(GLOBAL_CONFIG_FILE, JSON.stringify(config, null, 2), { mode: 0o600 });
+  writeLocalSetting(key, value);
 }
 
 export function writeTrustEntry(
@@ -307,10 +372,20 @@ export function readPersistentDecisions(): Record<string, 'allow' | 'deny'> {
   return {};
 }
 
-export function writePersistentDecision(toolName: string, decision: 'allow' | 'deny'): void {
+/**
+ * Store a standing decision. An ALLOW is stored under the scope the prompt
+ * showed (`Bash(npm test)`, not `Bash`: node9Firewall#343); a deny stays
+ * tool-wide, as it was.
+ */
+export function writePersistentDecision(
+  toolName: string,
+  decision: 'allow' | 'deny',
+  args?: unknown
+): void {
   try {
     const decisions = readPersistentDecisions();
-    decisions[toolName] = decision;
+    const key = decision === 'allow' ? persistentScope(toolName, args).key : toolName;
+    decisions[key] = decision;
     atomicWriteSync(DECISIONS_FILE, JSON.stringify(decisions, null, 2));
     // broadcast('decisions') removed — only the browser dashboard
     // consumed it. The new `node9 decisions list` CLI re-reads the
@@ -459,17 +534,16 @@ export function broadcastForensic(finding: ScanFinding): void {
   broadcast('forensic', event);
 }
 
+/**
+ * The daemon's local UIs all went away (node9 tail and node9 monitor). Cards
+ * that only they could answer are abandoned; a card that Slack or the native
+ * popup can still answer stays open (the store decides which). An
+ * auto-started daemon exits once no card is left open.
+ */
 export function abandonPending(): void {
   setAbandonTimer(null);
-  pending.forEach((entry, id) => {
-    clearTimeout(entry.timer);
-    if (entry.waiter) entry.waiter('abandoned');
-    else entry.earlyDecision = 'abandoned';
-    pending.delete(id);
-    broadcast('remove', { id });
-  });
-
-  if (autoStarted) {
+  cards.abandonLocalOnly();
+  if (autoStarted && cards.open().length === 0) {
     try {
       fs.unlinkSync(DAEMON_PID_FILE);
     } catch {}
@@ -515,6 +589,9 @@ export const ACTIVITY_REBIND_WINDOW_MS = 60_000;
 const ACTIVITY_HEALTH_PROBE_MS = 2_000;
 
 let activitySocketServer: net.Server | null = null;
+// The socket file this daemon bound, so shutdown removes that file and never
+// one another daemon has since bound at the same path.
+let activitySocketIdentity: { dev: number; ino: number } | null = null;
 let activityHealthInterval: NodeJS.Timeout | null = null;
 let activityRebindAttempts: number[] = [];
 let activityCircuitTripped = false;
@@ -547,6 +624,11 @@ function shouldRebind(now: number = Date.now()): boolean {
 export const __activitySocketTestHooks = {
   shouldRebind,
   isCircuitTripped: () => activityCircuitTripped,
+  startProbeForTest: () => startHealthProbe(),
+  isProbeRunning: () => activityHealthInterval !== null,
+  attemptRebindForTest: (reason: string) => attemptRebind(reason),
+  isLiveOtherDaemonPid: (pid: unknown) => isLiveOtherDaemonPid(pid),
+  yieldForTest: () => yieldToOtherDaemon(),
   resetCircuitBreaker: () => {
     activityRebindAttempts = [];
     activityCircuitTripped = false;
@@ -555,22 +637,121 @@ export const __activitySocketTestHooks = {
 
 // startActivitySocket is called by startDaemon() after the HTTP server is up.
 export function startActivitySocket(): void {
+  ACTIVITY_SOCKET_PATH =
+    process.platform === 'win32'
+      ? windowsActivityPipeName()
+      : chooseActivitySocketPath(process.env, os.homedir());
+  if (!ACTIVITY_SOCKET_PATH) {
+    logActivitySocket('no private location for the activity socket; the hook reports over HTTP');
+    return;
+  }
   bindActivitySocket();
 
-  // Polling probe — checks every ACTIVITY_HEALTH_PROBE_MS whether the socket
-  // file is still present. setInterval cannot self-trigger from its own
-  // bind/unlink work the way fs.watch did, so no rebind loops.
-  activityHealthInterval = setInterval(() => {
-    if (!fs.existsSync(ACTIVITY_SOCKET_PATH)) attemptRebind('health-probe');
-  }, ACTIVITY_HEALTH_PROBE_MS);
-  activityHealthInterval.unref();
+  startHealthProbe();
 
-  process.on('exit', () => {
-    if (activityHealthInterval) clearInterval(activityHealthInterval);
-    try {
-      fs.unlinkSync(ACTIVITY_SOCKET_PATH);
-    } catch {}
-  });
+  // Every way out runs this: a normal exit, and SIGTERM/SIGINT, which
+  // startDaemon() turns into process.exit().
+  process.on('exit', stopActivitySocket);
+}
+
+// Polling probe, every ACTIVITY_HEALTH_PROBE_MS. setInterval cannot
+// self-trigger from its own bind/unlink work the way fs.watch did, so no
+// rebind loops.
+function startHealthProbe(): void {
+  if (activityHealthInterval) clearInterval(activityHealthInterval);
+  activityHealthInterval = setInterval(probeActivitySocket, ACTIVITY_HEALTH_PROBE_MS);
+  activityHealthInterval.unref();
+}
+
+function stopHealthProbe(): void {
+  if (activityHealthInterval) clearInterval(activityHealthInterval);
+  activityHealthInterval = null;
+}
+
+/** A pid that names a live process other than this one. The same range check
+ *  as server.ts: process.kill(0 | -1, 0) does not throw, so 0 and -1 would
+ *  read as alive. */
+function isLiveOtherDaemonPid(pid: unknown): boolean {
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0 || pid > 4_194_304)
+    return false;
+  if (pid === process.pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** True when daemon.pid names another daemon that is alive: this one is being
+ *  replaced (a restart or a takeover) and must not take the socket back. */
+function anotherDaemonOwnsPidFile(): boolean {
+  try {
+    const raw = fs.readFileSync(path.join(homeDir, '.node9', 'daemon.pid'), 'utf-8');
+    return isLiveOtherDaemonPid((JSON.parse(raw) as { pid?: unknown }).pid);
+  } catch {
+    return false;
+  }
+}
+
+// Logged once per yield, so a long handover does not fill hook-debug.log.
+let activityYieldLogged = false;
+
+/** Another live daemon owns daemon.pid: leave the socket alone this tick, but
+ *  keep probing, so the socket comes back once that daemon is gone (code
+ *  review of 2026-11-06: stopping here left no socket for good). */
+function yieldToOtherDaemon(): void {
+  if (!activityYieldLogged) {
+    logActivitySocket('another daemon owns daemon.pid; this one leaves the socket to it');
+    activityYieldLogged = true;
+  }
+}
+
+/** The socket file is gone, or (review of 2026-11-06) a different socket now
+ *  sits at the path: the agent, as the same user, can remove the socket and
+ *  bind its own there to receive every activity line. Either way: bind again,
+ *  unless a newer daemon owns the pid file. */
+function probeActivitySocket(): void {
+  const socketPath = ACTIVITY_SOCKET_PATH;
+  if (!socketPath) return;
+  if (process.platform === 'win32') {
+    if (!fs.existsSync(socketPath)) attemptRebind('health-probe');
+    return;
+  }
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(socketPath);
+  } catch {
+    attemptRebind('health-probe');
+    return;
+  }
+  const bound = activitySocketIdentity;
+  if (!bound || (st.dev === bound.dev && st.ino === bound.ino)) return;
+  if (anotherDaemonOwnsPidFile()) {
+    yieldToOtherDaemon();
+    return;
+  }
+  activityYieldLogged = false;
+  attemptRebind('socket-replaced');
+}
+
+/** Removes the socket this daemon bound, then its per-HOME directory if that
+ *  is now empty. Runs once, on the way out. The server is not closed: the
+ *  process ends anyway, and Node's close() unlinks whatever file is at the
+ *  path, even a socket another daemon bound there since. */
+export function stopActivitySocket(): void {
+  stopHealthProbe();
+  const socketPath = ACTIVITY_SOCKET_PATH;
+  const bound = activitySocketIdentity;
+  ACTIVITY_SOCKET_PATH = null;
+  activitySocketIdentity = null;
+  if (!socketPath || !bound || process.platform === 'win32') return;
+  try {
+    const st = fs.lstatSync(socketPath);
+    if (isOwnStaleSocket(socketPath) && st.dev === bound.dev && st.ino === bound.ino)
+      fs.unlinkSync(socketPath);
+  } catch {}
+  removeOwnSocketDir(socketPath, process.env, os.homedir());
 }
 
 function attemptRebind(reason: string): void {
@@ -582,6 +763,9 @@ function attemptRebind(reason: string): void {
       reason: 'rebind-loop',
       message: 'Activity socket repeatedly disappearing — run: node9 daemon restart',
     });
+    // Tripped for good (until a restart): stop probing, or this logged once
+    // every tick (review of 2026-11-06).
+    stopHealthProbe();
     return;
   }
   logActivitySocket(`rebinding (reason: ${reason}, attempt ${activityRebindAttempts.length})`);
@@ -595,9 +779,27 @@ function attemptRebind(reason: string): void {
 }
 
 function bindActivitySocket(): void {
-  // Clean up stale socket file from previous run / failed bind
+  if (!ACTIVITY_SOCKET_PATH) return;
+  // The directory may have been removed while the daemon ran: make it again,
+  // or move to the next private location and tell daemon.pid.
+  if (process.platform !== 'win32' && !ensureActivitySocketDir(ACTIVITY_SOCKET_PATH)) {
+    const moved = chooseActivitySocketPath(process.env, os.homedir());
+    if (!moved) {
+      logActivitySocket('the activity socket directory is gone and none can be made; using HTTP');
+      return;
+    }
+    ACTIVITY_SOCKET_PATH = moved;
+    for (const listener of activitySocketPathListeners) {
+      try {
+        listener();
+      } catch {}
+    }
+  }
+  const socketPath = ACTIVITY_SOCKET_PATH;
+  // A stale socket of our own from a previous run is removed; anything else
+  // at that path (another user's file, a link) is left alone.
   try {
-    fs.unlinkSync(ACTIVITY_SOCKET_PATH);
+    if (isOwnStaleSocket(socketPath)) fs.unlinkSync(socketPath);
   } catch {}
 
   const ACTIVITY_MAX_BYTES = 1024 * 1024; // 1 MB guard against runaway senders
@@ -717,8 +919,16 @@ function bindActivitySocket(): void {
     logActivitySocket(`server error: ${err.message}`);
   });
 
-  unixServer.listen(ACTIVITY_SOCKET_PATH, () => {
-    logActivitySocket(`bound to ${ACTIVITY_SOCKET_PATH}`);
+  unixServer.listen(socketPath, () => {
+    // The directory is already private; the socket is 0600 as well.
+    if (process.platform !== 'win32') {
+      try {
+        fs.chmodSync(socketPath, 0o600);
+        const st = fs.lstatSync(socketPath);
+        activitySocketIdentity = { dev: st.dev, ino: st.ino };
+      } catch {}
+    }
+    logActivitySocket(`bound to ${socketPath}`);
   });
   activitySocketServer = unixServer;
 }

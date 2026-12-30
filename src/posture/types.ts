@@ -5,6 +5,8 @@
 // or classification-only: it never executes a payload, never mutates state,
 // and never emits a secret value (only the secret *type* + location).
 
+import type { AsiId } from '@node9/policy-engine';
+
 export type Severity = 'critical' | 'high' | 'medium' | 'advisory';
 
 /** Whose job it is to fix a finding. `node9` = there's a lever (a command);
@@ -28,9 +30,19 @@ export interface Coverage {
  * from a single tier. Internal: not rendered, not shipped.
  */
 export type CoverageProbe =
-  | { kind: 'fileRead'; paths: string[] } // → scanFilePath (DLP layer)
+  | {
+      kind: 'fileRead'; // → scanFilePath (DLP layer)
+      paths: string[];
+      /** The row's fix is a jail step: annotateCoverage rewrites it to the step
+       *  that fits the state (enable the jail, jail a file, or the mode). */
+      jailFix?: boolean;
+      /** A sentence that goes before the jail step, when the real fix is not the
+       *  jail (a plaintext secret is moved out of the file first). */
+      lead?: string;
+    }
   | { kind: 'command'; command: string } // → evaluatePolicy (policy layer)
   | { kind: 'egress' } // → config.policy.egress
+  | { kind: 'gateWired' } // → partial while node9 enforces (its hook judges the call)
   | { kind: 'cantFix' }; // → always advisory (OS/infra)
 
 export interface Finding {
@@ -67,11 +79,21 @@ export interface Finding {
   cost?: string;
   /** The enforcement bridge: what node9 can do about it (the free→paid hook). */
   fix?: string;
+  /** The OWASP Agentic Top 10 risk this finding falls under, from the
+   *  category (policy-engine owasp.ts). Set by `runPosture`, shipped. */
+  owasp?: AsiId;
   /** Set by `annotateCoverage` — node9's enforcement relationship to this finding. */
   coverage?: Coverage;
   /** How to assess coverage for this finding (internal; not shipped — render
    *  may read `kind` for phrasing, e.g. "reads of" on fileRead). */
   coverageProbe?: CoverageProbe;
+  /** The row describes node9's own setting or presence, in a category that
+   *  also holds rows about the machine. On a machine where node9 was never
+   *  set up it does not apply (first-run.ts). */
+  needsGuard?: true;
+  /** What the row says on a machine with no node9: a fix step that names no
+   *  node9 command, and a `why` that names no node9 setting (first-run.ts). */
+  withoutNode9?: { fix?: string; why?: string };
   /** Internal: this finding is only OPEN because node9 isn't enforcing — the
    *  Coverage check already reports that gap, so drop it when open to avoid
    *  double-surfacing the same root cause. (e.g. egress locked but not wired.) */
@@ -85,6 +107,10 @@ export interface CheckContext {
   cwd: string;
   /** Optional agent name, threaded into the policy evaluation. */
   agent?: string;
+  /** The environment the agent inherits, for the Secrets env-var check.
+   *  Defaults to this process's; the daemon passes {} because its own
+   *  environment is not the shell the agent runs from. */
+  env?: NodeJS.ProcessEnv;
 }
 
 export interface PostureCheck {
@@ -107,6 +133,19 @@ export interface PostureResult {
   tier: 'good' | 'at-risk' | 'critical';
   /** Number of checks evaluated — the score denominator. */
   checksRun: number;
+  /** Which layer governs policy on this machine. The renderer says so once,
+   *  because on a workspace-governed machine no fix is a local command. */
+  policySource?: 'workspace' | 'local';
+  /** Set when node9 was never set up on this machine: the result holds only
+   *  the rows that are true without it (first-run.ts). */
+  unguarded?: Unguarded;
+}
+
+export interface Unguarded {
+  /** The coding agents found on the machine, by display name. */
+  agentsFound: string[];
+  /** The checks that need a runtime guard and were left out of the score. */
+  notScored: string[];
 }
 
 export interface Headline {

@@ -1,8 +1,10 @@
 // src/ui/native.ts
 import { spawn, ChildProcess } from 'child_process';
+import fs from 'fs';
 import path from 'path';
 import { smartTruncate, extractContext } from '../context-sniper';
 import { safeMessage } from '../utils/safe-text';
+import { extractCommandPattern } from '../auth/state';
 
 export const isTestEnv = () => {
   return (
@@ -25,18 +27,31 @@ export const MIN_INTERACTION_MS = 400;
 // Pure decision logic for the native popup, extracted so it can be unit-tested
 // without spawning a real dialog. Fails closed: only a non-spurious affirmative
 // resolves to allow / always_allow; everything else is deny.
+/** The popup's third button. It grants a one-hour trust, and says so: it
+ *  used to read "Always Allow" / "never ask again" (node9Firewall#343). */
+export const TRUST_BUTTON = 'Trust 1h';
+
+/** What the one-hour trust covers, as the popup words it. `scope` is the
+ *  command prefix a shell tool's trust is limited to, absent for other tools. */
+export function trustScopeText(toolName: string, scope: string | undefined): string {
+  return scope ? `commands starting with "${scope}"` : `${toolName} calls`;
+}
+
 export function resolveNativeDecision(opts: {
   code: number;
   output: string;
   elapsedMs: number;
   locked: boolean;
-}): 'allow' | 'deny' | 'always_allow' {
+}): 'allow' | 'deny' | 'always_allow' | 'trust_recipients' {
   const { code, output, elapsedMs, locked } = opts;
   if (locked) return 'deny';
   // Fail closed: an affirmative that arrives faster than a human could read the
   // dialog and click is spurious (timeout-as-0, WM auto-close, headless dismiss).
   const tooFast = elapsedMs < MIN_INTERACTION_MS;
-  if (output.includes('Always Allow')) return tooFast ? 'deny' : 'always_allow';
+  if (output.includes('Allow & trust')) return tooFast ? 'deny' : 'trust_recipients';
+  // The button that writes a one-hour trust. Its internal name predates the
+  // label: it never was permanent (node9Firewall#343).
+  if (output.includes(TRUST_BUTTON)) return tooFast ? 'deny' : 'always_allow';
   if (code === 0) return tooFast ? 'deny' : 'allow';
   return 'deny';
 }
@@ -135,6 +150,24 @@ export function formatArgs(
   return { intent: 'EXEC', message: smartTruncate(JSON.stringify(parsed), 200) };
 }
 
+/** True when `sendDesktopNotification` has a way to reach the user here. For a
+ *  change node9 makes by itself, which nobody would otherwise hear of. */
+export function canShowDesktopNotification(): boolean {
+  if (isTestEnv()) return false;
+  if (process.platform === 'darwin') return true;
+  if (process.platform !== 'linux') return false;
+  const runtimeDir = process.env.XDG_RUNTIME_DIR;
+  const hasBus =
+    !!process.env.DBUS_SESSION_BUS_ADDRESS ||
+    (!!runtimeDir && fs.existsSync(path.join(runtimeDir, 'bus')));
+  return (
+    hasBus &&
+    (process.env.PATH ?? '')
+      .split(path.delimiter)
+      .some((dir) => dir !== '' && fs.existsSync(path.join(dir, 'notify-send')))
+  );
+}
+
 export function sendDesktopNotification(title: string, body: string): void {
   if (isTestEnv()) return;
   try {
@@ -142,30 +175,45 @@ export function sendDesktopNotification(title: string, body: string): void {
       // Escape \ before " to prevent AppleScript string injection via crafted notification content.
       const esc = (s: string) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
       const script = `display notification "${esc(body)}" with title "${esc(title)}"`;
-      spawn('osascript', ['-e', script], { detached: true, stdio: 'ignore' }).unref();
+      detachedQuiet('osascript', ['-e', script]);
     } else if (process.platform === 'linux') {
-      spawn('notify-send', [title, body, '--icon=dialog-warning'], {
-        detached: true,
-        stdio: 'ignore',
-      }).unref();
+      detachedQuiet('notify-send', [title, body, '--icon=dialog-warning']);
     }
   } catch {
     /* ignore */
   }
 }
 
+/**
+ * Start a notifier and forget it. A missing binary is reported on the child's
+ * 'error' event, after spawn() returned: with no listener Node throws it as an
+ * uncaught exception, and the daemon died on a Linux machine with no
+ * `notify-send` the first time it had something to say (node9-proxy#522).
+ */
+function detachedQuiet(command: string, args: string[]): void {
+  const child = spawn(command, args, { detached: true, stdio: 'ignore' });
+  child.on('error', () => {
+    /* no notifier on this machine: the notification is dropped */
+  });
+  child.unref();
+}
+
 function escapePango(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-function buildPlainMessage(
+/** Exported for its wording rows (node9Firewall#343). */
+export function buildPlainMessage(
   toolName: string,
   formattedArgs: string,
   agent: string | undefined,
   explainableLabel: string | undefined,
   locked: boolean,
   allowCount: number = 1,
-  ruleDescription?: string
+  ruleDescription?: string,
+  exposure = false,
+  trustScope: string | null = null,
+  trustNoun = 'this address'
 ): string {
   const lines: string[] = [];
 
@@ -179,14 +227,22 @@ function buildPlainMessage(
   lines.push('');
   lines.push(formattedArgs);
 
-  if (allowCount >= 3) {
+  if (allowCount >= 3 && !exposure && trustScope) {
     lines.push('');
-    lines.push(`💡 Approved ${allowCount - 1}× before — "Always Allow" creates a permanent rule`);
+    lines.push(
+      `💡 Approved ${allowCount - 1}× before. "${TRUST_BUTTON}" stops this prompt for an hour`
+    );
   }
 
   if (!locked) {
     lines.push('');
-    lines.push('↵ Enter = Allow ↵   |   ⎋ Esc = Block ⎋   |   "Always Allow" = never ask again');
+    lines.push(
+      exposure
+        ? `↵ Enter = Allow once   |   ⎋ Esc = Block   |   "Allow & trust" = ${trustNoun} is fine from now on`
+        : trustScope
+          ? `↵ Enter = Allow ↵   |   ⎋ Esc = Block ⎋   |   "${TRUST_BUTTON}" = no prompt for ${trustScope} for 1 hour`
+          : '↵ Enter = Allow ↵   |   ⎋ Esc = Block ⎋'
+    );
   }
 
   return lines.join('\n');
@@ -199,7 +255,10 @@ function buildPangoMessage(
   explainableLabel: string | undefined,
   locked: boolean,
   allowCount: number = 1,
-  ruleDescription?: string
+  ruleDescription?: string,
+  exposure = false,
+  trustScope: string | null = null,
+  trustNoun = 'this address'
 ): string {
   const lines: string[] = [];
 
@@ -216,17 +275,21 @@ function buildPangoMessage(
   lines.push('');
   lines.push(`<tt>${escapePango(formattedArgs)}</tt>`);
 
-  if (allowCount >= 3) {
+  if (allowCount >= 3 && !exposure && trustScope) {
     lines.push('');
     lines.push(
-      `<span foreground="#f0c040">💡 Approved ${allowCount - 1}× before — "Always Allow" creates a permanent rule</span>`
+      `<span foreground="#f0c040">💡 Approved ${allowCount - 1}× before. "${TRUST_BUTTON}" stops this prompt for an hour</span>`
     );
   }
 
   if (!locked) {
     lines.push('');
     lines.push(
-      '<small>↵ Enter = <b>Allow ↵</b>   |   ⎋ Esc = <b>Block ⎋</b>   |   "Always Allow" = never ask again</small>'
+      exposure
+        ? `<small>↵ Enter = <b>Allow once</b>   |   ⎋ Esc = <b>Block</b>   |   "Allow &amp; trust" = ${trustNoun} is fine from now on</small>`
+        : trustScope
+          ? `<small>↵ Enter = <b>Allow ↵</b>   |   ⎋ Esc = <b>Block ⎋</b>   |   "${TRUST_BUTTON}" = no prompt for ${escapePango(trustScope)} for 1 hour</small>`
+          : '<small>↵ Enter = <b>Allow ↵</b>   |   ⎋ Esc = <b>Block ⎋</b></small>'
     );
   }
 
@@ -243,9 +306,32 @@ export async function askNativePopup(
   matchedField?: string,
   matchedWord?: string,
   allowCount: number = 1,
-  ruleDescription?: string
-): Promise<'allow' | 'deny' | 'always_allow'> {
+  ruleDescription?: string,
+  /** fw#318 P5: an exposure card offers "Allow & trust" instead of the trust button. */
+  exposureDestinations: readonly string[] = [],
+  /**
+   * Whether a one-hour trust can answer this call. False for a call-specific
+   * review (a credential, an exposure, an app permission): the button is then
+   * not offered. It used to be shown and silently allow once
+   * (node9Firewall#343).
+   */
+  trustOffered = false,
+  /** node9Firewall#593: the card asks about someone else's project, and
+   *  "Allow & trust" stores that project. */
+  projectTrust = false
+): Promise<'allow' | 'deny' | 'always_allow' | 'trust_recipients'> {
   if (isTestEnv()) return 'deny';
+  // The same scope the trust session is written with (auth/state.ts).
+  const trustScope = trustOffered
+    ? trustScopeText(toolName, extractCommandPattern(toolName, args))
+    : null;
+  const trustNoun = exposureDestinations.length > 0 ? 'this address' : 'this project';
+  const thirdButton =
+    exposureDestinations.length > 0 || projectTrust
+      ? 'Allow & trust'
+      : trustScope
+        ? TRUST_BUTTON
+        : null;
 
   const { message: formattedArgs, intent } = formatArgs(args, matchedField, matchedWord);
   const intentLabel = intent === 'EDIT' ? 'Code Edit' : 'Action Approval';
@@ -258,7 +344,10 @@ export async function askNativePopup(
     explainableLabel,
     locked,
     allowCount,
-    ruleDescription
+    ruleDescription,
+    exposureDestinations.length > 0 || projectTrust,
+    trustScope,
+    trustNoun
   );
 
   return new Promise((resolve) => {
@@ -288,7 +377,9 @@ export async function askNativePopup(
       if (process.platform === 'darwin') {
         const buttons = locked
           ? `buttons {"Waiting…"} default button "Waiting…"`
-          : `buttons {"Block ⎋", "Always Allow", "Allow ↵"} default button "Allow ↵" cancel button "Block ⎋"`;
+          : thirdButton
+            ? `buttons {"Block ⎋", "${thirdButton}", "Allow ↵"} default button "Allow ↵" cancel button "Block ⎋"`
+            : `buttons {"Block ⎋", "Allow ↵"} default button "Allow ↵" cancel button "Block ⎋"`;
         const script = `on run argv\ntell application "System Events"\nactivate\ndisplay dialog (item 1 of argv) with title (item 2 of argv) ${buttons}\nend tell\nend run`;
         childProcess = spawn('osascript', ['-e', script, '--', message, title]);
       } else if (process.platform === 'linux') {
@@ -299,7 +390,10 @@ export async function askNativePopup(
           explainableLabel,
           locked,
           allowCount,
-          ruleDescription
+          ruleDescription,
+          exposureDestinations.length > 0 || projectTrust,
+          trustScope,
+          trustNoun
         );
         // No --timeout: zenity's timeout exit code is 0 on X11/XWayland, which
         // the close handler would silently treat as "allow". Instead we rely on
@@ -318,7 +412,7 @@ export async function askNativePopup(
         ];
         if (!locked) {
           argsList.push('--cancel-label', 'Block  ⎋');
-          argsList.push('--extra-button', 'Always Allow');
+          if (thirdButton) argsList.push('--extra-button', thirdButton);
         }
         childProcess = spawn('zenity', argsList);
       } else if (process.platform === 'win32') {

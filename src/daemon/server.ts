@@ -1,14 +1,44 @@
 // src/daemon/server.ts
 // HTTP server for the Node9 localhost approval daemon.
 // All route handlers live here; shared state is in daemon/state.ts.
+import {
+  ensureAutostartHealthy,
+  isDashboardMachine,
+  isLoginServiceOptedOut,
+  scheduleAutostartSelfHeal,
+  shouldInstallMissingAutostart,
+} from './service';
+import { onIdleTimeout, spawnDaemonRefresh } from './idle';
+import { startAppDetection } from '../apps/daemon';
+import { startAddonsIndexRefresh } from './addons-index';
 import http from 'http';
+import { autoMigrateLocalConfig } from '../config/migrate';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { randomUUID } from 'crypto';
-import { spawnSync } from 'child_process';
+import { addTrustedRecipient } from '../auth/trusted-recipients';
+import { addTrustedProject } from '../auth/trusted-projects';
+import {
+  CARD_PROTOCOL,
+  CHANNELS,
+  channelFromDecisionSource,
+  legacyWaitFields,
+  parseDecisionRecord,
+  personRecord,
+  recordFromLegacyResolve,
+  recordFromVerdict,
+  type Channel,
+} from '../auth/decision-record';
+import type { Card, CardKind, CardRequest } from './cards';
 import chalk from 'chalk';
-import { authorizeHeadless, getGlobalSettings, getConfig, _resetConfigCache } from '../core';
+import {
+  authorizeHeadless,
+  getGlobalSettings,
+  getConfig,
+  getCredentials,
+  _resetConfigCache,
+} from '../core';
 import { isKeyedForPolicy } from '../config/keyed-guard';
 // SHIELDS / readActiveShields no longer used in server.ts after the
 // /shields route was removed (v3 browser-removal). CLI shield commands
@@ -23,6 +53,13 @@ import {
 import { buildScanSummary } from '../scan-summary';
 import { CURRENT_BUILD, buildIdString, parseBuildId, compareBuild } from './build-id';
 import {
+  loadDaemonKey,
+  healthProof,
+  HEALTH_NONCE,
+  probePortHolder,
+  isUnverifiedHolder,
+} from './daemon-key';
+import {
   DAEMON_PORT,
   DAEMON_HOST,
   DAEMON_PID_FILE,
@@ -30,7 +67,7 @@ import {
   TRUST_DURATIONS,
   autoStarted,
   activityRing,
-  pending,
+  cards,
   sseClients,
   setDaemonServer,
   getAbandonTimer,
@@ -40,6 +77,8 @@ import {
   hasInteractiveClient,
   daemonRejectionHandlerRegistered,
   markRejectionHandlerRegistered,
+  daemonSignalHandlersRegistered,
+  markSignalHandlersRegistered,
   atomicWriteSync,
   redactArgs,
   appendAuditLog,
@@ -52,14 +91,15 @@ import {
   broadcast,
   abandonPending,
   startActivitySocket,
-  type PendingEntry,
+  getActivitySocketPath,
+  onActivitySocketPathChange,
   type SseClient,
-  type Decision,
   taintStore,
   sessionTaintStore,
+  sessionWriteStore,
+  sessionExposureStore,
   insightCounts,
   loadInsightCounts,
-  saveInsightCounts,
   sessionCounters,
   sessionHistory,
   type HudStatus,
@@ -79,7 +119,15 @@ import { startDlpScanner } from './dlp-scanner.js';
 import { startMcpReconciler } from './mcp-reconciler.js';
 import { startHookHeal } from './hook-heal.js';
 import { logDaemonStartup, recordStartupState } from './startup-log.js';
-import { readMcpToolsConfig, updateServerDiscovery, approveServer } from './mcp-tools.js';
+import { writeFileIfAbsentSync } from '../utils/atomic-write';
+import {
+  readMcpToolsConfig,
+  updateServerDiscovery,
+  approveServer,
+  sanitizeToolAnnotations,
+} from './mcp-tools.js';
+import { startOsvSync } from '../supply-chain/osv-sync';
+import { startHeartbeat } from './heartbeat';
 
 export type DaemonReportPeriod = 'today' | '7d' | '30d' | 'month';
 
@@ -197,6 +245,56 @@ export function buildDaemonReport(
   };
 }
 
+/** The approval timeout for a card whose caller sent none (an older hook,
+ *  the Python SDK), from the caller's project config. 0 means no timer; unset
+ *  takes the default. */
+function configTimeoutMs(config: ReturnType<typeof getConfig>): number {
+  const ms = config.settings.approvalTimeoutMs;
+  return ms ?? AUTO_DENY_MS;
+}
+
+/** The channels a /check request names, or null when it names none. */
+function parseChannels(v: unknown): Channel[] | null {
+  if (!Array.isArray(v)) return null;
+  const out = v.filter((c): c is Channel => (CHANNELS as readonly unknown[]).includes(c));
+  return out.length > 0 ? [...new Set(out)] : null;
+}
+
+/** Channels for a request that names none (older callers). A review card of
+ *  an older hook may also be answered by its native popup or its cloud poller,
+ *  which the daemon cannot see; listing them keeps such a card from being
+ *  abandoned when node9 tail closes. */
+function inferChannels(kind: CardKind, slackDelegated: boolean): Channel[] {
+  if (kind === 'evaluate') return ['terminal', 'monitor'];
+  return slackDelegated
+    ? ['terminal', 'monitor', 'cloud']
+    : ['terminal', 'monitor', 'native', 'cloud'];
+}
+
+/** A card as node9 tail and node9 monitor see it (SSE init and add). */
+function cardView(card: Card): Record<string, unknown> {
+  const r = card.request;
+  return {
+    id: card.id,
+    toolName: r.toolName,
+    args: r.args,
+    riskMetadata: r.riskMetadata,
+    ...(r.recoveryCommand && { recoveryCommand: r.recoveryCommand }),
+    ...(r.viewOnly && { viewOnly: true }),
+    slackDelegated: card.channels.includes('cloud') && !card.channels.includes('native'),
+    timestamp: card.createdAt,
+    deadline: card.deadline,
+    agent: r.agent,
+    mcpServer: r.mcpServer,
+    ...(card.kind === 'discovery' && {
+      type: 'mcp-discovery',
+      serverKey: r.serverKey,
+      mcpTools: r.mcpTools,
+    }),
+    allowCount: (insightCounts.get(r.toolName) ?? 0) + 1,
+  };
+}
+
 export function startDaemon(): void {
   // A4c: a synchronous throw in these inits used to exit the process silently
   // (stdio:'ignore' on the auto-start path). Record it so a startup death is
@@ -204,14 +302,35 @@ export function startDaemon(): void {
   // — that throws at import time, before this runs; A4b (child stderr → the same log)
   // is what captures those.
   try {
+    // Once after an upgrade: the config file moves to the v2 shape here, not
+    // in the hooks (see config/migrate.ts).
+    autoMigrateLocalConfig();
     startCostSync();
     startCloudSync();
     startForensicBroadcast();
     startAuditShipper();
+    startHeartbeat();
     startDlpScanner();
+    startOsvSync();
     startMcpReconciler();
+    startAddonsIndexRefresh(); // fw#376: the hook judges MCP servers from it
     startHookHeal();
+    startAppDetection(); // fw#390: found = protected
     loadInsightCounts(); // restore persisted nudge counters across restarts
+    // fw#409: keep the autostart unit enabled while the daemon runs. fw#572: on a
+    // dashboard machine, also install a missing unit for the next login, so an
+    // upgrade fixes a machine that never got one.
+    scheduleAutostartSelfHeal(
+      () => getConfig().settings.autoStartDaemon !== false,
+      (autoStartDaemon) =>
+        ensureAutostartHealthy(autoStartDaemon, {
+          installMissing: shouldInstallMissingAutostart({
+            env: process.env,
+            credentials: getCredentials(),
+            optedOut: isLoginServiceOptedOut(),
+          }),
+        })
+    );
   } catch (err) {
     // Preserve the FULL stack: to stderr (captured by the auto-start path's fd
     // redirect → daemon-startup.log, and shown for a foreground `node9 daemon`),
@@ -234,6 +353,41 @@ export function startDaemon(): void {
   //                           kept so any in-flight client requests
   //                           landing across the upgrade still work.
   const internalToken = randomUUID();
+
+  /** The "Allow + trust" half of a decision on an exposure card (fw#318 P5). */
+  const applyTrustRecipients = (entry: CardRequest): void => {
+    const dests = entry.riskMetadata?.exposureDestinations ?? [];
+    const project = entry.riskMetadata?.trustProject;
+    if (dests.length === 0 && !project) return;
+    let policySource: string | undefined;
+    try {
+      policySource = getConfig().policySource;
+    } catch {
+      policySource = undefined;
+    }
+    if (policySource !== 'workspace') {
+      for (const d of dests) {
+        try {
+          addTrustedRecipient(d, 'approval');
+        } catch {
+          /* a bad value is skipped; the allow still stands */
+        }
+      }
+      if (project) {
+        try {
+          addTrustedProject(project[0], project[1], 'approval');
+        } catch {
+          /* not stored: the person is asked again */
+        }
+      }
+    }
+    if (entry.sessionId && dests.length > 0) {
+      sessionExposureStore.approve(
+        entry.sessionId,
+        dests.map((d) => `${entry.toolName}|${d}`)
+      );
+    }
+  };
   const validToken = (req: http.IncomingMessage) =>
     req.headers['x-node9-internal'] === internalToken ||
     req.headers['x-node9-token'] === internalToken;
@@ -242,6 +396,20 @@ export function startDaemon(): void {
   // re-stat'd. CURRENT_BUILD is a module-load constant, so /health reports the
   // code this process LOADED even after a rebuild overwrites dist on disk.
   const startedAt = new Date().toISOString();
+  // The launcher this daemon runs from, links resolved. A hook reads it from
+  // the pid file to tell a REBUILD of this install from another checkout that
+  // happens to hold a newer file of the same version (refresh-stamp.ts).
+  let entry: string | undefined;
+  try {
+    if (process.argv[1]) entry = fs.realpathSync(process.argv[1]);
+  } catch {
+    /* unknown entry: a same-version rebuild then waits for a restart */
+  }
+
+  // This HOME's daemon key (fw#445): /health proves with it, and a start that
+  // finds the port held checks the holder's proof against it. Null when it
+  // cannot be kept safely; this daemon then proves nothing and adopts no one.
+  const daemonKey = loadDaemonKey();
 
   // ── Graceful Idle Timeout ────────────────────────────────────────────────
   const IDLE_TIMEOUT_MS = 12 * 60 * 60 * 1000; // 12 hours
@@ -251,16 +419,27 @@ export function startDaemon(): void {
     if (watchMode) return; // Watch mode — never idle-timeout
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
-      if (autoStarted) {
-        try {
-          fs.unlinkSync(DAEMON_PID_FILE);
-        } catch {}
-      }
-      process.exit(0);
+      onIdleTimeout({
+        dashboard: () => isDashboardMachine(process.env, getCredentials()),
+        refresh: () => spawnDaemonRefresh(),
+        keepRunning: resetIdleTimer,
+        exit: () => {
+          if (autoStarted) {
+            try {
+              fs.unlinkSync(DAEMON_PID_FILE);
+            } catch {}
+          }
+          process.exit(0);
+        },
+      });
     }, IDLE_TIMEOUT_MS);
     idleTimer.unref(); // Don't hold the process open just for the timer
   }
   resetIdleTimer(); // Start the clock
+
+  // Approval cards: drop decided cards nobody read, withdraw cards whose asker
+  // never waited (src/daemon/cards.ts sweep).
+  setInterval(() => cards.sweep(), 10_000).unref();
 
   // Allowed Host header values — DNS rebinding guard.
   // A malicious website that DNS-rebinds attacker.com → 127.0.0.1 would send
@@ -314,21 +493,8 @@ export function startDaemon(): void {
       sseClients.add(sseClient);
       res.write(
         `event: init\ndata: ${JSON.stringify({
-          requests: Array.from(pending.values()).map((e) => ({
-            id: e.id,
-            toolName: e.toolName,
-            args: e.args,
-            riskMetadata: e.riskMetadata,
-            ...(e.recoveryCommand && { recoveryCommand: e.recoveryCommand }),
-            ...(e.viewOnly && { viewOnly: true }),
-            slackDelegated: e.slackDelegated,
-            timestamp: e.timestamp,
-            agent: e.agent,
-            mcpServer: e.mcpServer,
-            allowCount: (insightCounts.get(e.toolName) ?? 0) + 1,
-          })),
+          requests: cards.open().map(cardView),
           orgName: getOrgName(),
-          autoDenyMs: getConfig().settings.approvalTimeoutMs ?? AUTO_DENY_MS,
         })}\n\n`
       );
       // event: decisions / shields-status / csrf removed in v3 sprint.
@@ -349,7 +515,7 @@ export function startDaemon(): void {
       }
       return req.on('close', () => {
         sseClients.delete(sseClient);
-        if (sseClients.size === 0 && pending.size > 0) {
+        if (sseClients.size === 0 && cards.open().length > 0) {
           // Give 10s if browser was already open (page reload / brief disconnect),
           // 15s on cold-start (browser needs time to open and connect SSE).
           setAbandonTimer(setTimeout(abandonPending, getHadBrowserClient() ? 10_000 : 15_000));
@@ -364,178 +530,122 @@ export function startDaemon(): void {
 
         const body = await readBody(req);
         if (body.length > 65_536) return res.writeHead(413).end();
-        const {
+        const parsed = JSON.parse(body) as Record<string, unknown>;
+        const { toolName, args, agent, mcpServer, riskMetadata, recoveryCommand, activityId, cwd } =
+          parsed;
+        if (typeof toolName !== 'string' || !toolName) return res.writeHead(400).end();
+        const fromCLI = parsed.fromCLI === true;
+        // review: node9's own callers, which already decided this call needs a
+        // person; the daemon never checks it again (it used to, with the wrong
+        // config, and allowed project rules: approval-card design, defect 1).
+        // Every hook, gateway and proxy sends the fromCLI key. evaluate: an
+        // external caller (the Python SDK sends neither), which the daemon checks.
+        const kind: CardKind =
+          parsed.kind === 'review' || parsed.kind === 'evaluate'
+            ? parsed.kind
+            : 'fromCLI' in parsed
+              ? 'review'
+              : 'evaluate';
+        const projectCwd = typeof cwd === 'string' && path.isAbsolute(cwd) ? cwd : undefined;
+        const projectConfig = getConfig(projectCwd);
+        const timeoutMs =
+          typeof parsed.timeoutMs === 'number' &&
+          Number.isFinite(parsed.timeoutMs) &&
+          parsed.timeoutMs >= 0
+            ? parsed.timeoutMs
+            : configTimeoutMs(projectConfig);
+        const sessionId = parsed.sessionId;
+        const request: CardRequest = {
           toolName,
           args,
-          slackDelegated = false,
-          agent,
-          mcpServer,
-          riskMetadata,
-          recoveryCommand,
-          skipBackgroundAuth = false,
-          viewOnly = false,
-          fromCLI = false,
-          activityId,
-          cwd,
-          localSmartRuleMatched = false,
-        } = JSON.parse(body);
+          ...(riskMetadata && typeof riskMetadata === 'object'
+            ? { riskMetadata: riskMetadata as CardRequest['riskMetadata'] }
+            : {}),
+          ...(typeof recoveryCommand === 'string' && recoveryCommand && { recoveryCommand }),
+          ...(parsed.viewOnly === true && { viewOnly: true }),
+          ...(typeof agent === 'string' && { agent }),
+          ...(typeof mcpServer === 'string' && { mcpServer }),
+          ...(typeof sessionId === 'string' && sessionId.length <= 256 && { sessionId }),
+          ...(projectCwd && { cwd: projectCwd }),
+          ...(parsed.protocol === CARD_PROTOCOL && { protocol: CARD_PROTOCOL }),
+        };
         // When fromCLI is true the CLI already sent an 'activity' event with
         // activityId via the Unix socket. Reuse that ID so the daemon's
         // 'activity-result' broadcast matches what tail.ts has in its pending map.
-        const id = (fromCLI && typeof activityId === 'string' && activityId) || randomUUID();
-        const entry: PendingEntry = {
-          id,
-          toolName,
-          args,
-          riskMetadata: riskMetadata ?? undefined,
-          ...(typeof recoveryCommand === 'string' && recoveryCommand && { recoveryCommand }),
-          ...(viewOnly && { viewOnly: true }),
-          agent: typeof agent === 'string' ? agent : undefined,
-          mcpServer: typeof mcpServer === 'string' ? mcpServer : undefined,
-          slackDelegated: !!slackDelegated,
-          timestamp: Date.now(),
-          earlyDecision: null,
-          waiter: null,
-          timer: setTimeout(() => {
-            if (pending.has(id)) {
-              const e = pending.get(id)!;
-              appendAuditLog({
-                toolName: e.toolName,
-                args: e.args,
-                decision: 'auto-deny',
-              });
-              if (e.waiter) e.waiter('deny', 'No response — auto-denied after timeout');
-              else {
-                e.earlyDecision = 'deny';
-                e.earlyReason = 'No response — auto-denied after timeout';
-              }
-              pending.delete(id);
-              broadcast('remove', { id, decision: 'deny' });
-            }
-          }, getConfig().settings.approvalTimeoutMs ?? AUTO_DENY_MS),
-        };
-        pending.set(id, entry);
+        const card = cards.register(request, {
+          id: fromCLI && typeof activityId === 'string' && activityId ? activityId : undefined,
+          kind,
+          channels:
+            parseChannels(parsed.channels) ?? inferChannels(kind, parsed.slackDelegated === true),
+          timeoutMs,
+        });
 
         // Flight recorder: CLI callers already sent 'activity' via the Unix socket
         // (notifyActivity), so skip it here to avoid duplicate entries. External
         // callers (non-CLI integrations) set fromCLI=false and need the broadcast.
         if (!fromCLI) {
           broadcast('activity', {
-            id,
-            ts: entry.timestamp,
+            id: card.id,
+            ts: card.createdAt,
             tool: toolName,
             args: redactArgs(args),
             status: 'pending',
-            agent: entry.agent,
-            mcpServer: entry.mcpServer,
+            agent: request.agent,
+            mcpServer: request.mcpServer,
           });
         }
 
-        const projectCwd = typeof cwd === 'string' && path.isAbsolute(cwd) ? cwd : undefined;
-        const projectConfig = getConfig(projectCwd);
         const browserEnabled = projectConfig.settings.approvers?.browser !== false;
         const terminalEnabled = projectConfig.settings.approvers?.terminal !== false;
         // Broadcast 'add' when the browser dashboard is on OR terminal approver is
         // enabled. Tail may connect after the event fires and will see pending entries
         // via the SSE stream's initial state — don't gate on hasInteractiveClient().
         if (browserEnabled || terminalEnabled) {
-          broadcast('add', {
-            id,
-            toolName,
-            args,
-            riskMetadata: entry.riskMetadata,
-            ...(entry.recoveryCommand && { recoveryCommand: entry.recoveryCommand }),
-            ...(entry.viewOnly && { viewOnly: true }),
-            slackDelegated: entry.slackDelegated,
-            agent: entry.agent,
-            mcpServer: entry.mcpServer,
-            interactive: terminalEnabled,
-            // allowCount = what this count will be if the user allows.
-            // Terminal uses this to show the 💡 insight line on the Nth consecutive approval.
-            allowCount: (insightCounts.get(toolName) ?? 0) + 1,
-          });
-          // Browser auto-open removed: approvals route through terminal popup
-          // and native popup; the local browser UI is opt-in via
-          // `node9 daemon start --openui`. Users who want the browser
-          // dashboard can open localhost:7391 manually.
+          broadcast('add', { ...cardView(card), interactive: terminalEnabled });
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ id, allowCount: (insightCounts.get(toolName) ?? 0) + 1 }));
+        res.end(
+          JSON.stringify({
+            id: card.id,
+            allowCount: (insightCounts.get(toolName) ?? 0) + 1,
+            protocol: CARD_PROTOCOL,
+            deadline: card.deadline,
+          })
+        );
 
-        // Run the full policy + cloud + native pipeline in the background.
-        // Browser and terminal racers are skipped (no TTY, browser card already exists via SSE).
-        // Skip when slackDelegated: the hook process already owns the cloud race for this
-        // request — running a second initNode9SaaS here would create a duplicate pending
-        // cloud request that never gets resolved.
-        // Skip when skipBackgroundAuth: check.ts owns the recovery menu decision and will
-        // resolve the entry via /resolve/ after the tty menu completes.
-        if (slackDelegated || skipBackgroundAuth) return;
+        if (kind !== 'evaluate') return;
+        // The external caller's check, with ITS working directory. A rule
+        // verdict decides the card; a review leaves it for a person, the timer
+        // or the cloud; a crash leaves it open (no invented deny).
         authorizeHeadless(
           toolName,
           args,
+          { agent: request.agent, mcpServer: request.mcpServer },
           {
-            agent: typeof agent === 'string' ? agent : undefined,
-            mcpServer: typeof mcpServer === 'string' ? mcpServer : undefined,
-          },
-          { calledFromDaemon: true, localSmartRuleMatched: !!localSmartRuleMatched }
+            calledFromDaemon: true,
+            ...(projectCwd && { cwd: projectCwd }),
+            localSmartRuleMatched: parsed.localSmartRuleMatched === true,
+          }
         )
           .then((result) => {
-            const e = pending.get(id);
-            if (!e) return; // Already resolved (browser click or auto-deny timer)
-
-            // If no background channels were available (no cloud, no native),
-            // leave the entry alive so the browser dashboard can decide.
-            if (result.noApprovalMechanism) return;
-
-            // In audit mode the hook auto-approves without blocking the tool.
-            // The daemon entry is for display only — leave it for browser/tail
-            // to resolve interactively (or for the auto-deny timer).
-            if (result.checkedBy === 'audit') return;
-
-            // First write wins — POST /decision (browser or tail) may have already
-            // resolved this entry while authorizeHeadless was running in the background.
-            if (e.earlyDecision !== null) return;
-
-            // ── Flight Recorder: update the feed item with the final verdict ──
+            if (cards.get(card.id)?.state !== 'open') return;
+            if (result.noApprovalMechanism || result.checkedBy === 'audit') return;
             broadcast('activity-result', {
-              id,
+              id: card.id,
               status: result.approved
                 ? 'allow'
                 : result.blockedByLabel?.includes('DLP')
                   ? 'dlp'
                   : 'block',
               label: result.blockedByLabel,
-              agent: e.agent,
-              mcpServer: e.mcpServer,
+              agent: request.agent,
+              mcpServer: request.mcpServer,
             });
-
-            clearTimeout(e.timer);
-            const decision: Decision = result.approved ? 'allow' : 'deny';
-            appendAuditLog({ toolName: e.toolName, args: e.args, decision });
-            if (e.waiter) {
-              e.waiter(decision, result.reason);
-              pending.delete(id);
-              broadcast('remove', { id, decision });
-            } else {
-              e.earlyDecision = decision;
-              e.earlyReason = result.reason;
-            }
+            cards.decide(card.id, recordFromVerdict(result));
           })
-          .catch((err) => {
-            const e = pending.get(id);
-            if (!e) return;
-            clearTimeout(e.timer);
-            const reason =
-              (err as { reason?: string })?.reason || 'No response — request timed out';
-            if (e.waiter) e.waiter('deny', reason);
-            else {
-              e.earlyDecision = 'deny';
-              e.earlyReason = reason;
-            }
-            pending.delete(id);
-            broadcast('remove', { id, decision: 'deny' });
+          .catch((err: unknown) => {
+            console.error(chalk.red('[node9 daemon] check of an evaluate card failed:'), err);
           });
-
         return;
       } catch {
         res.writeHead(400).end();
@@ -544,41 +654,37 @@ export function startDaemon(): void {
 
     if (req.method === 'GET' && pathname.startsWith('/wait/')) {
       const id = pathname.split('/').pop()!;
-      const entry = pending.get(id);
-      if (!entry) return res.writeHead(404).end();
-      if (entry.earlyDecision) {
-        clearTimeout(entry.timer);
-        const source = entry.decisionSource;
-        pending.delete(id);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        const body: { decision: Decision; reason?: string; source?: string } = {
-          decision: entry.earlyDecision,
-        };
-        if (entry.earlyReason) body.reason = entry.earlyReason;
-        if (source) body.source = source;
-        return res.end(JSON.stringify(body));
-      }
-      entry.waiter = (d, reason?) => {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        const body: { decision: Decision; reason?: string; source?: string } = { decision: d };
-        if (reason) body.reason = reason;
-        if (entry.decisionSource) body.source = entry.decisionSource;
-        res.end(JSON.stringify(body));
-      };
-      // When the CLI aborts the long-poll (e.g. native popup won the race),
-      // clean up the entry and dismiss the tail card.
-      // Delay 200ms so the Event Bridge POST /resolve/ (fired in finish() just
-      // after abort()) arrives first and carries the real decision.
-      // If /resolve/ arrives first it deletes the entry — the timeout is a no-op.
-      req.on('close', () => {
-        setTimeout(() => {
-          const e = pending.get(id);
-          if (e && e.waiter && e.earlyDecision === null) {
-            clearTimeout(e.timer);
-            pending.delete(id);
-            broadcast('remove', { id }); // no decision — preserves tail count
-          }
-        }, 200);
+      const card = cards.get(id);
+      if (!card) return res.writeHead(404).end();
+      // A protocol-2 caller registered this card with the internal token; a
+      // card from an older caller (or the Python SDK) is read without one.
+      if (card.request.protocol === CARD_PROTOCOL && !validToken(req))
+        return res.writeHead(403).end();
+      const ctrl = new AbortController();
+      let answered = false;
+      // The asker closed its long-poll: if it was the last one, the store
+      // withdraws the open card (no timing guess, no early delete).
+      res.on('close', () => {
+        if (!answered) ctrl.abort();
+      });
+      void cards.wait(id, ctrl.signal).then((outcome) => {
+        answered = true;
+        if (res.writableEnded || res.destroyed) return;
+        if (outcome.kind === 'decided') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              protocol: CARD_PROTOCOL,
+              record: outcome.record,
+              ...legacyWaitFields(outcome.record),
+            })
+          );
+        } else if (outcome.kind === 'withdrawn') {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ protocol: CARD_PROTOCOL, withdrawn: true }));
+        } else {
+          res.writeHead(404).end();
+        }
       });
       return;
     }
@@ -587,85 +693,90 @@ export function startDaemon(): void {
       if (!validToken(req)) return res.writeHead(403).end();
       try {
         const id = pathname.split('/').pop()!;
-        const entry = pending.get(id);
-        if (!entry) return res.writeHead(404).end();
-        // Idempotency: first write wins.
-        if (entry.earlyDecision !== null) {
+        const card = cards.get(id);
+        if (!card) return res.writeHead(404).end();
+        // Idempotency: first write wins. The loser learns what won.
+        if (card.state === 'decided') {
           res.writeHead(409, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ conflict: true, decision: entry.earlyDecision }));
+          return res.end(
+            JSON.stringify({ conflict: true, decision: card.record!.decision, record: card.record })
+          );
         }
-        const { decision, persist, trustDuration, reason, source } = JSON.parse(
+        if (card.request.viewOnly) return res.writeHead(409).end();
+        const { decision, persist, trustDuration, reason, source, trustRecipients } = JSON.parse(
           await readBody(req)
         ) as {
-          decision: string;
-          persist?: boolean;
-          trustDuration?: string;
-          reason?: string;
-          source?: string;
+          decision?: unknown;
+          persist?: unknown;
+          trustDuration?: unknown;
+          reason?: unknown;
+          source?: unknown;
+          trustRecipients?: unknown;
         };
 
-        // Trust session
-        if (decision === 'trust' && trustDuration) {
-          const ms = TRUST_DURATIONS[trustDuration] ?? 60 * 60_000;
-          const commandPattern = extractCommandPattern(entry.toolName, entry.args);
-          writeTrustEntry(entry.toolName, ms, commandPattern);
-          appendAuditLog({
-            toolName: entry.toolName,
-            args: entry.args,
-            decision: `trust:${trustDuration}`,
-          });
-          clearTimeout(entry.timer);
-          if (entry.waiter) {
-            entry.waiter('allow');
-            pending.delete(id);
-            broadcast('remove', { id, decision: 'allow' });
-          } else {
-            entry.earlyDecision = 'allow';
-            broadcast('remove', { id, decision: 'allow' });
-            entry.timer = setTimeout(() => pending.delete(id), 30_000);
-          }
-          res.writeHead(200);
-          return res.end(JSON.stringify({ ok: true }));
-        }
-
-        const resolvedDecision = decision === 'allow' || decision === 'deny' ? decision : 'deny';
-        if (persist) writePersistentDecision(entry.toolName, resolvedDecision);
-        appendAuditLog({
-          toolName: entry.toolName,
-          args: entry.args,
-          decision: resolvedDecision,
+        // One schema. A request the daemon cannot read exactly is refused:
+        // node9 monitor's trust key used to omit the duration and fall
+        // through to a PERMANENT deny of the whole tool (defect 2).
+        const via = channelFromDecisionSource(source);
+        if (!via) return res.writeHead(400).end();
+        const isTrust = decision === 'trust';
+        if (decision !== 'allow' && decision !== 'deny' && !isTrust)
+          return res.writeHead(400).end();
+        if (isTrust && (typeof trustDuration !== 'string' || !(trustDuration in TRUST_DURATIONS)))
+          return res.writeHead(400).end();
+        if (persist === true && isTrust) return res.writeHead(400).end();
+        const verdict: 'allow' | 'deny' = isTrust ? 'allow' : (decision as 'allow' | 'deny');
+        const redirect =
+          via.redirect && typeof reason === 'string' && reason ? reason.slice(0, 2000) : undefined;
+        const record = personRecord(via.channel, verdict, {
+          ...(redirect && { redirect }),
+          ...(isTrust
+            ? { standing: 'trust' as const, trustDuration: trustDuration as string }
+            : persist === true
+              ? {
+                  standing:
+                    verdict === 'allow' ? ('always-allow' as const) : ('always-deny' as const),
+                }
+              : verdict === 'allow' && trustRecipients === true
+                ? { standing: 'trust-recipients' as const }
+                : {}),
         });
-        clearTimeout(entry.timer);
 
-        // ── Smart Rule Suggestions ────────────────────────────────────────────
-        // Track human allow decisions. The browser dashboard's
-        // suggestion-card surface is gone (v3 sprint), so the
-        // suggestion tracker no longer fires. insightCounts still
-        // drives the 💡 hint in `node9 tail` after N consecutive allows.
-        if (resolvedDecision === 'allow' && !persist) {
-          insightCounts.set(entry.toolName, (insightCounts.get(entry.toolName) ?? 0) + 1);
-          saveInsightCounts();
-        } else if (resolvedDecision === 'deny') {
-          insightCounts.delete(entry.toolName);
-          saveInsightCounts();
+        const outcome = cards.decide(id, record);
+        if (!outcome) return res.writeHead(404).end();
+        if (!outcome.won) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          return res.end(
+            JSON.stringify({
+              conflict: true,
+              decision: outcome.record.decision,
+              record: outcome.record,
+            })
+          );
         }
 
-        // source is validated against an allowlist AFTER appendAuditLog so the
-        // raw user-supplied value never reaches any log string — no log injection.
-        const VALID_SOURCES = new Set(['terminal', 'browser', 'native', 'terminal-redirect']);
-        if (source && VALID_SOURCES.has(source)) entry.decisionSource = source;
-        if (entry.waiter) {
-          entry.waiter(resolvedDecision, reason);
-          pending.delete(id!);
-          broadcast('remove', { id, decision: resolvedDecision });
-        } else {
-          entry.earlyDecision = resolvedDecision;
-          entry.earlyReason = reason;
-          broadcast('remove', { id, decision: resolvedDecision });
-          entry.timer = setTimeout(() => pending.delete(id!), 30_000);
+        // Standing decisions only once this answer won the card.
+        if (isTrust) {
+          const ms = TRUST_DURATIONS[trustDuration as string];
+          writeTrustEntry(
+            card.request.toolName,
+            ms,
+            extractCommandPattern(card.request.toolName, card.request.args)
+          );
+        } else if (persist === true) {
+          writePersistentDecision(card.request.toolName, verdict, card.request.args);
+        } else if (verdict === 'allow' && trustRecipients === true) {
+          // fw#318 P5: "Allow + trust this address". Only an exposure card
+          // carries destinations; the list is written locally unless the
+          // workspace owns the policy, and the session's exposure is cleared for
+          // those destinations either way.
+          applyTrustRecipients(card.request);
         }
-        res.writeHead(200);
-        return res.end(JSON.stringify({ ok: true }));
+        if (card.kind === 'discovery' && verdict === 'allow' && card.request.serverKey) {
+          approveServer(card.request.serverKey, []);
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ ok: true, record: outcome.record }));
       } catch {
         res.writeHead(400).end();
       }
@@ -687,9 +798,8 @@ export function startDaemon(): void {
       try {
         const counters = sessionCounters.get();
         // PR-2 §0.6: the HUD's mode is the EFFECTIVE mode from the full
-        // merge — getGlobalSettings reads the raw local file (default
-        // 'audit'), which on a keyed machine is exactly the value the
-        // machine ignores.
+        // merge — getGlobalSettings reads the raw local file, which on a
+        // keyed machine is exactly the value the machine ignores.
         const mode = getConfig().settings.mode as HudStatus['mode'];
         const status: HudStatus = {
           mode,
@@ -753,6 +863,7 @@ export function startDaemon(): void {
     // dist and misreport the running code as current, making same-version
     // takeover impossible (G3 in rogue-daemon-code-design.md).
     if (req.method === 'GET' && pathname === '/health') {
+      const nonce = reqUrl.searchParams.get('nonce') ?? '';
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(
         JSON.stringify({
@@ -761,6 +872,12 @@ export function startDaemon(): void {
           pid: process.pid,
           startedAt,
           autoStarted,
+          // Cards a person has not decided yet: `node9 daemon refresh` waits
+          // for them before it replaces this process.
+          openCards: cards.open().length,
+          // fw#445: the key proof, for a start that finds this port held.
+          ...(daemonKey &&
+            HEALTH_NONCE.test(nonce) && { proof: healthProof(daemonKey, nonce, process.pid) }),
         })
       );
     }
@@ -818,45 +935,27 @@ export function startDaemon(): void {
     // moves to the new `node9 decisions list / clear` CLI in step 7.
 
     if (req.method === 'POST' && pathname.startsWith('/resolve/')) {
-      const internalAuth = req.headers['x-node9-internal'];
-      if (internalAuth !== internalToken) return res.writeHead(403).end();
+      // The hook reports the winner of its own racers (native popup, cloud
+      // poller). First decision wins at the card; the reply carries the
+      // winning record, which the hook adopts when it lost.
+      if (!validToken(req)) return res.writeHead(403).end();
       try {
         const id = pathname.split('/').pop()!;
-        const entry = pending.get(id);
-        if (!entry) return res.writeHead(404).end();
-        const { decision, source } = JSON.parse(await readBody(req)) as {
-          decision: string;
-          source?: string;
+        if (!cards.get(id)) return res.writeHead(404).end();
+        const body = JSON.parse(await readBody(req)) as {
+          decision?: unknown;
+          source?: unknown;
+          record?: unknown;
         };
-        const resolvedResolveDecision: Decision = decision === 'allow' ? 'allow' : 'deny';
-        appendAuditLog({
-          toolName: entry.toolName,
-          args: entry.args,
-          decision: resolvedResolveDecision,
-        });
-        clearTimeout(entry.timer);
-
-        // insightCounts tracks all human approvals so the 💡 insight
-        // line appears consistently across all approval channels (tail).
-        // The Smart Rule Suggestions surface (browser-only) was removed
-        // in v3 sprint; suggestionTracker is no longer driven from here.
-        if (resolvedResolveDecision === 'allow') {
-          insightCounts.set(entry.toolName, (insightCounts.get(entry.toolName) ?? 0) + 1);
-          saveInsightCounts();
-        } else {
-          insightCounts.delete(entry.toolName);
-          saveInsightCounts();
-        }
-
-        const VALID_RESOLVE_SOURCES = new Set(['terminal', 'browser', 'native']);
-        if (source && VALID_RESOLVE_SOURCES.has(source)) entry.decisionSource = source;
-
-        if (entry.waiter) entry.waiter(resolvedResolveDecision);
-        else entry.earlyDecision = resolvedResolveDecision;
-        pending.delete(id);
-        broadcast('remove', { id, decision: resolvedResolveDecision });
-        res.writeHead(200);
-        return res.end(JSON.stringify({ ok: true }));
+        const record =
+          parseDecisionRecord(body.record) ??
+          recordFromLegacyResolve(body.decision === 'allow' ? 'allow' : 'deny', body.source);
+        const outcome = cards.decide(id, record);
+        if (!outcome) return res.writeHead(404).end();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(
+          JSON.stringify({ protocol: CARD_PROTOCOL, won: outcome.won, record: outcome.record })
+        );
       } catch {
         res.writeHead(400).end();
       }
@@ -956,17 +1055,17 @@ export function startDaemon(): void {
         let codex: ScanResult = EMPTY_SCAN;
 
         try {
-          claude = scanClaudeHistory(d);
+          claude = await scanClaudeHistory(d);
         } catch (e) {
           console.error('Claude scan failed:', e);
         }
         try {
-          gemini = scanGeminiHistory(d);
+          gemini = await scanGeminiHistory(d);
         } catch (e) {
           console.error('Gemini scan failed:', e);
         }
         try {
-          codex = scanCodexHistory(d);
+          codex = await scanCodexHistory(d);
         } catch (e) {
           console.error('Codex scan failed:', e);
         }
@@ -1001,8 +1100,11 @@ export function startDaemon(): void {
     // ── Taint — record a tainted file path ───────────────────────────────────
     // Called by the hook process after a DLP write-block to persist the taint
     // in the long-running daemon so later tool calls can check it.
-    // No CSRF token required — callers are local hook subprocesses, not browsers.
+    // The taint decides whether an upload is held, so only a holder of the
+    // internal token may write, read or move it, as for the session-taint
+    // routes: another local process must not be able to plant or move a taint.
     if (req.method === 'POST' && pathname === '/taint') {
+      if (!validToken(req)) return res.writeHead(403).end();
       try {
         const body = JSON.parse(await readBody(req)) as {
           path?: unknown;
@@ -1030,6 +1132,7 @@ export function startDaemon(): void {
     // ── Taint check — query whether any paths are tainted ────────────────────
     // Called by the hook process before approving a network/upload operation.
     if (req.method === 'POST' && pathname === '/taint/check') {
+      if (!validToken(req)) return res.writeHead(403).end();
       try {
         const body = JSON.parse(await readBody(req)) as { paths?: unknown };
         if (!Array.isArray(body.paths)) {
@@ -1057,10 +1160,43 @@ export function startDaemon(): void {
       }
     }
 
+    // ── Session writes (fw#372 A3) — files an agent wrote, and the question
+    // whether a script about to run is one of them. Local hook subprocesses
+    // only, like /taint; bodies carry paths, never content.
+    if (req.method === 'POST' && (pathname === '/written' || pathname === '/written/check')) {
+      // Whether a script is judged from its content depends on this record, so
+      // only a holder of the internal token may write or read it, as for the
+      // session-taint routes: a local process must not be able to flush it.
+      if (!validToken(req)) return res.writeHead(403).end();
+      try {
+        const body = JSON.parse(await readBody(req)) as { paths?: unknown };
+        if (
+          !Array.isArray(body.paths) ||
+          body.paths.length > 64 ||
+          (body.paths as unknown[]).some((p) => typeof p !== 'string')
+        ) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'paths must be an array of up to 64 strings' }));
+        }
+        const paths = body.paths as string[];
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (pathname === '/written') {
+          sessionWriteStore.record(paths);
+          return res.end(JSON.stringify({ ok: true }));
+        }
+        return res.end(JSON.stringify({ written: sessionWriteStore.check(paths) }));
+      } catch {
+        res.writeHead(400).end();
+        return;
+      }
+    }
+
     // ── Taint propagate — copy/move taint from source to destination path ────
     // Called by the hook process after a file copy (cp) or move (mv) involving
     // a tainted source. clearSource=true implements mv semantics.
     if (req.method === 'POST' && pathname === '/taint/propagate') {
+      // clearSource moves a taint off a file: token holders only, like /taint.
+      if (!validToken(req)) return res.writeHead(403).end();
       try {
         const body = JSON.parse(await readBody(req)) as {
           src?: unknown;
@@ -1085,6 +1221,9 @@ export function startDaemon(): void {
     // output, so its next high-risk call is routed to review. Set by the
     // PostToolUse `log` hook; queried by the next PreToolUse `check`.
     if (req.method === 'POST' && pathname === '/session-taint') {
+      // fw#318 decision 6: the taint decides whether a call is held, so only a
+      // holder of the internal token may write, read or clear it.
+      if (!validToken(req)) return res.writeHead(403).end();
       try {
         const body = JSON.parse(await readBody(req)) as {
           sessionId?: unknown;
@@ -1106,6 +1245,9 @@ export function startDaemon(): void {
     }
 
     if (req.method === 'POST' && pathname === '/session-taint/check') {
+      // fw#318 decision 6: the taint decides whether a call is held, so only a
+      // holder of the internal token may write, read or clear it.
+      if (!validToken(req)) return res.writeHead(403).end();
       try {
         const body = JSON.parse(await readBody(req)) as { sessionId?: unknown };
         if (typeof body.sessionId !== 'string') {
@@ -1113,8 +1255,13 @@ export function startDaemon(): void {
           return res.end(JSON.stringify({ error: 'sessionId must be a string' }));
         }
         const record = sessionTaintStore.check(body.sessionId);
+        // fw#318: the same round trip says whether the session is exposed, so
+        // a deleted marker file cannot hide it from the calls that ask here.
+        const exposed = sessionExposureStore.check(body.sessionId) !== null;
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify(record ? { tainted: true, record } : { tainted: false }));
+        return res.end(
+          JSON.stringify(record ? { tainted: true, record, exposed } : { tainted: false, exposed })
+        );
       } catch {
         res.writeHead(400).end();
         return;
@@ -1122,11 +1269,17 @@ export function startDaemon(): void {
     }
 
     if (req.method === 'GET' && pathname === '/session-taint/list') {
+      // fw#318 decision 6: the taint decides whether a call is held, so only a
+      // holder of the internal token may write, read or clear it.
+      if (!validToken(req)) return res.writeHead(403).end();
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ records: sessionTaintStore.list() }));
     }
 
     if (req.method === 'POST' && pathname === '/session-taint/clear') {
+      // fw#318 decision 6: the taint decides whether a call is held, so only a
+      // holder of the internal token may write, read or clear it.
+      if (!validToken(req)) return res.writeHead(403).end();
       try {
         const body = JSON.parse(await readBody(req)) as { sessionId?: unknown; all?: unknown };
         if (body.all === true) {
@@ -1187,6 +1340,149 @@ export function startDaemon(): void {
       }
     }
 
+    // ── Session exposure (fw#318) — the session READ outside content. Set by
+    // the PostToolUse `log` hook and the gateway; the user's own mentions by
+    // the UserPromptSubmit hook; queried by the next PreToolUse `check`.
+    // Every route takes the internal token: the record decides whether a
+    // send is held, so no other local process may write or clear it.
+    if (pathname.startsWith('/session-exposure')) {
+      if (!validToken(req)) return res.writeHead(403).end();
+      const json = (code: number, body: unknown) => {
+        res.writeHead(code, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify(body));
+      };
+      const strings = (v: unknown): string[] =>
+        Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+      try {
+        if (req.method === 'POST' && pathname === '/session-exposure') {
+          const body = JSON.parse(await readBody(req)) as {
+            sessionId?: unknown;
+            source?: { tool?: unknown; server?: unknown; word?: unknown; eid?: unknown };
+            destinations?: unknown;
+            text?: unknown;
+            cut?: unknown;
+          };
+          if (typeof body.sessionId !== 'string' || typeof body.source?.tool !== 'string')
+            return json(400, { error: 'sessionId and source.tool are required strings' });
+          const first = sessionExposureStore.mark(
+            body.sessionId,
+            {
+              tool: body.source.tool.slice(0, 200),
+              server:
+                typeof body.source.server === 'string'
+                  ? body.source.server.slice(0, 80)
+                  : undefined,
+              word:
+                typeof body.source.word === 'string' ? body.source.word.slice(0, 40) : undefined,
+              eid: typeof body.source.eid === 'string' ? body.source.eid.slice(0, 64) : undefined,
+              at: Date.now(),
+            },
+            strings(body.destinations),
+            undefined,
+            // The text read, fingerprinted and dropped (node9Firewall#536): a
+            // hook that sends none leaves the session's memory writes held.
+            typeof body.text === 'string'
+              ? {
+                  text: body.text,
+                  cut: body.cut === true,
+                  ...(Array.isArray(body.destinations)
+                    ? { destinations: strings(body.destinations) }
+                    : {}),
+                }
+              : undefined
+          );
+          // `first`: the hook then reports the user's own repositories.
+          return json(200, { ok: true, first });
+        }
+        if (req.method === 'POST' && pathname === '/session-exposure/own') {
+          const body = JSON.parse(await readBody(req)) as { sessionId?: unknown; repos?: unknown };
+          if (typeof body.sessionId !== 'string')
+            return json(400, { error: 'sessionId must be a string' });
+          return json(200, {
+            ok: sessionExposureStore.setOwnRepos(body.sessionId, strings(body.repos)),
+          });
+        }
+        if (req.method === 'POST' && pathname === '/session-exposure/user-mentioned') {
+          const body = JSON.parse(await readBody(req)) as {
+            sessionId?: unknown;
+            destinations?: unknown;
+            text?: unknown;
+          };
+          if (typeof body.sessionId !== 'string')
+            return json(400, { error: 'sessionId must be a string' });
+          sessionExposureStore.mention(
+            body.sessionId,
+            strings(body.destinations),
+            undefined,
+            typeof body.text === 'string' ? body.text : undefined
+          );
+          return json(200, { ok: true });
+        }
+        if (req.method === 'POST' && pathname === '/session-exposure/check') {
+          const body = JSON.parse(await readBody(req)) as {
+            sessionId?: unknown;
+            written?: unknown;
+          };
+          if (typeof body.sessionId !== 'string')
+            return json(400, { error: 'sessionId must be a string' });
+          const record = sessionExposureStore.check(body.sessionId);
+          if (!record) return json(200, { exposed: false });
+          // `written`: the text of a memory write, compared with what the
+          // session read. The answer names runs of the caller's own text.
+          const carried =
+            typeof body.written === 'string'
+              ? sessionExposureStore.carried(body.sessionId, body.written)
+              : null;
+          return json(200, { exposed: true, record, ...(carried ? { carried } : {}) });
+        }
+        if (req.method === 'POST' && pathname === '/session-exposure/approve') {
+          const body = JSON.parse(await readBody(req)) as { sessionId?: unknown; keys?: unknown };
+          if (typeof body.sessionId !== 'string')
+            return json(400, { error: 'sessionId must be a string' });
+          return json(200, {
+            ok: sessionExposureStore.approve(body.sessionId, strings(body.keys)),
+          });
+        }
+        if (req.method === 'POST' && pathname === '/session-exposure/redirect') {
+          const body = JSON.parse(await readBody(req)) as {
+            sessionId?: unknown;
+            paths?: unknown;
+            callId?: unknown;
+          };
+          if (typeof body.sessionId !== 'string')
+            return json(400, { error: 'sessionId must be a string' });
+          // A list with anything but strings in it is not a list of files.
+          if (!Array.isArray(body.paths) || body.paths.some((p) => typeof p !== 'string'))
+            return json(400, { error: 'paths must be an array of strings' });
+          return json(200, {
+            verdict: sessionExposureStore.claimRedirect(
+              body.sessionId,
+              body.paths as string[],
+              typeof body.callId === 'string' ? body.callId : undefined
+            ),
+          });
+        }
+        if (req.method === 'GET' && pathname === '/session-exposure/list') {
+          return json(200, { records: sessionExposureStore.list() });
+        }
+        if (req.method === 'POST' && pathname === '/session-exposure/clear') {
+          const body = JSON.parse(await readBody(req)) as { sessionId?: unknown; all?: unknown };
+          if (body.all === true) {
+            const cleared = sessionExposureStore.list().length;
+            sessionExposureStore.clear();
+            return json(200, { ok: true, cleared });
+          }
+          if (typeof body.sessionId !== 'string' || body.sessionId.length === 0)
+            return json(400, { error: 'sessionId (non-empty) or all:true is required' });
+          const cleared = sessionExposureStore.clearSession(body.sessionId) ? 1 : 0;
+          return json(200, { ok: true, cleared });
+        }
+        return res.writeHead(404).end();
+      } catch {
+        return res.writeHead(400).end();
+      }
+    }
+
     if (req.method === 'POST' && pathname === '/mcp/discovered') {
       // Called by gateway, requires internal token
       if (req.headers['x-node9-internal'] !== internalToken) return res.writeHead(403).end();
@@ -1204,42 +1500,39 @@ export function startDaemon(): void {
         }
 
         const safeName = typeof name === 'string' && name ? name.slice(0, 80) : undefined;
-        const status = updateServerDiscovery(serverKey, tools, safeName);
+        // Name, description and boolean annotations only: a server's tools/list
+        // is outside content and the inventory file is read by every hook.
+        const safeTools = (tools as unknown[])
+          .filter((t): t is Record<string, unknown> => !!t && typeof t === 'object')
+          .filter((t) => typeof t.name === 'string' && (t.name as string).length <= 200)
+          .map((t) => {
+            const ann = sanitizeToolAnnotations(t.annotations);
+            return {
+              name: t.name as string,
+              ...(typeof t.description === 'string'
+                ? { description: (t.description as string).slice(0, 2000) }
+                : {}),
+              ...(ann ? { annotations: ann } : {}),
+            };
+          });
+        const status = updateServerDiscovery(serverKey, safeTools, safeName);
         if (status === 'new' || status === 'drift') {
           appendAuditLog({
             toolName: `mcp-server:${serverKey}`,
             args: { toolCount: tools.length, status },
             decision: 'mcp-discovered',
           });
-          // Trigger interactive approval flow
-          const id = randomUUID();
-          const entry: PendingEntry = {
-            id,
-            type: 'mcp-discovery',
-            serverKey,
-            mcpTools: tools,
-            toolName: 'mcp-discovery',
-            args: { serverKey, tools: tools.length },
-            timestamp: Date.now(),
-            slackDelegated: false,
-            timer: setTimeout(() => {
-              if (pending.has(id)) {
-                pending.delete(id);
-                broadcast('remove', { id, decision: 'deny' });
-              }
-            }, 60_000), // 60s timeout for discovery
-            waiter: null,
-            earlyDecision: null,
-          };
-          pending.set(id, entry);
-          broadcast('add', {
-            id,
-            type: 'mcp-discovery',
-            serverKey,
-            mcpTools: tools,
-            toolName: 'mcp-discovery',
-            args: { serverKey, toolCount: tools.length },
-          });
+          // A card for a person to approve the server's tools in node9 tail.
+          const card = cards.register(
+            {
+              toolName: 'mcp-discovery',
+              args: { serverKey, toolCount: tools.length },
+              serverKey,
+              mcpTools: tools,
+            },
+            { kind: 'discovery', channels: ['terminal', 'monitor'], timeoutMs: 60_000 }
+          );
+          broadcast('add', cardView(card));
         }
 
         res.writeHead(200).end();
@@ -1279,21 +1572,22 @@ export function startDaemon(): void {
       if (!validToken(req)) return res.writeHead(403).end();
       try {
         const { id, serverKey, disabledTools } = JSON.parse(await readBody(req));
-        const entry = pending.get(id);
-        if (!entry || entry.type !== 'mcp-discovery' || entry.serverKey !== serverKey) {
+        const card = typeof id === 'string' ? cards.get(id) : undefined;
+        if (!card || card.kind !== 'discovery' || card.request.serverKey !== serverKey) {
           res.writeHead(404).end();
           return;
         }
-
-        clearTimeout(entry.timer);
+        const outcome = cards.decide(card.id, personRecord('terminal', 'allow'));
+        if (!outcome?.won) {
+          res.writeHead(409).end();
+          return;
+        }
         approveServer(serverKey, disabledTools);
         appendAuditLog({
           toolName: `mcp-server:${serverKey}`,
           args: { disabledTools },
           decision: 'allow',
         });
-        pending.delete(id);
-        broadcast('remove', { id, decision: 'allow' });
         res.writeHead(200).end();
         return;
       } catch {
@@ -1357,25 +1651,33 @@ export function startDaemon(): void {
     server.listen(DAEMON_PORT, DAEMON_HOST);
   }
 
+  function refuseUnverifiedHolder(): void {
+    logDaemonStartup(
+      'port-held-unverified',
+      `:${DAEMON_PORT} is held by a process that is not a node9 daemon of this user`
+    );
+    recordStartupState(
+      'failed',
+      'port-held-unverified',
+      `:${DAEMON_PORT} is held by a process that could not prove it is this user's node9 daemon (another program, or a daemon started with another HOME) — stop it, then: node9 daemon --background`
+    );
+    process.exit(0);
+  }
+
   // Task #18 commit (b) — the takeover decision against a LIVE pidfile holder.
   // Rule (rogue-daemon-code-design.md §4): strictly newer build → cooperative
   // /shutdown + take the port; same-or-newer holder → yield exactly as before;
   // holder without /health (pre-#18 build) → yield (startup NEVER signals a
   // process; clearing legacy rogues is `node9 daemon restart`'s job, G1).
   async function decideAgainstHolder(holderPid: number, holderToken: string | null): Promise<void> {
-    let holderBuildId: string | null = null;
-    try {
-      const res = await fetch(`http://${DAEMON_HOST}:${DAEMON_PORT}/health`, {
-        signal: AbortSignal.timeout(800),
-      });
-      if (res.ok) {
-        const j = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-        if (j && typeof j.buildId === 'string') holderBuildId = j.buildId;
-      }
-    } catch {
-      /* port held but /health unreachable — treat as unknown build, yield */
-    }
+    // fw#445: the holder gets the token or a yield only when it is a node9
+    // daemon. /health unreachable: unknown build, yield as before.
+    const holder = await probePortHolder(daemonKey, DAEMON_HOST, DAEMON_PORT);
+    const holderBuildId = holder.buildId;
     const holderBuild = holderBuildId ? parseBuildId(holderBuildId) : null;
+    if (isUnverifiedHolder(daemonKey !== null, holder, holderBuild, CURRENT_BUILD)) {
+      return refuseUnverifiedHolder();
+    }
 
     if (holderBuild && compareBuild(CURRENT_BUILD, holderBuild) > 0 && holderToken) {
       // I am strictly newer and can authenticate — ask the holder to yield.
@@ -1478,97 +1780,80 @@ export function startDaemon(): void {
       }
 
       // No PID file but port is in use — orphaned daemon from a previous run.
-      fetch(`http://${DAEMON_HOST}:${DAEMON_PORT}/settings`, {
-        signal: AbortSignal.timeout(1000),
-      })
-        .then((res) => {
-          if (res.ok) {
-            // Try to recover the orphan's PID and re-create the PID file so
-            // future stop/status calls can find it. Try `ss` first (Linux,
-            // fast); fall back to `lsof` (macOS + portable Linux).
-            let adopted = false;
-            try {
-              let orphanPid: number | null = null;
-              const ss = spawnSync('ss', ['-Htnp', `sport = :${DAEMON_PORT}`], {
-                encoding: 'utf8',
-                timeout: 1000,
-              });
-              if (!ss.error && ss.status === 0) {
-                const m = ss.stdout?.match(/pid=(\d+)/);
-                if (m) orphanPid = parseInt(m[1], 10);
-              } else if (
-                (ss.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT' ||
-                ss.status === null
-              ) {
-                const lsof = spawnSync(
-                  'lsof',
-                  ['-nP', `-iTCP:${DAEMON_PORT}`, '-sTCP:LISTEN', '-t'],
-                  { encoding: 'utf8', timeout: 1000 }
-                );
-                if (!lsof.error && lsof.status === 0) {
-                  const first = (lsof.stdout ?? '').split('\n')[0].trim();
-                  if (/^\d+$/.test(first)) orphanPid = parseInt(first, 10);
-                }
-              }
-              if (orphanPid !== null) {
-                process.kill(orphanPid, 0);
-                // G2 (task #18): internalToken is null, NOT this process's token
-                // — the holder never knew our token, and writing it would make
-                // a later /shutdown 401 against a healthy daemon. null tells
-                // readers "cannot token-auth; use the pid" (restart's fallback).
-                atomicWriteSync(
-                  DAEMON_PID_FILE,
-                  JSON.stringify({
-                    pid: orphanPid,
-                    port: DAEMON_PORT,
-                    internalToken: null,
-                    autoStarted,
-                  }),
-                  { mode: 0o600 }
-                );
-                adopted = true;
-              }
-            } catch {}
-            // The two outcomes here are NOT the same, and recording them
-            // identically is how a silent failure loop gets built:
-            if (adopted) {
-              // A healthy daemon owns the port and the pid file now names it.
-              logDaemonStartup(
-                'port-in-use-orphan',
-                `adopted the daemon already on :${DAEMON_PORT}`
-              );
-              recordStartupState('ok-elsewhere');
-            } else {
-              // Something holds the port but we could not identify it (no ss/lsof,
-              // or the pid is not ours to signal), so NO pid file was written —
-              // and every CLI keeps reporting "daemon not running" while each new
-              // start exits 0 right here. That loop is invisible unless it is
-              // recorded as the failure it is.
-              // NB: this branch is gated on /settings answering OK, so the daemon
-              // on the port is provably HEALTHY — it just could not be identified
-              // (no `ss`/`lsof`, or its pid is not ours to signal). Telling the
-              // user to kill it would be wrong; the problem is only that every
-              // pid-file-based command will keep reporting "not running".
-              logDaemonStartup(
-                'orphan-unidentified',
-                `healthy daemon on :${DAEMON_PORT} could not be identified — no pid file written`
-              );
-              recordStartupState(
-                'failed',
-                'orphan-unidentified',
-                `a healthy daemon is running on :${DAEMON_PORT} but its process could not be identified, so node9 cannot track it — install \`ss\` or \`lsof\`, or restart it with: node9 daemon --background`
-              );
-            }
-            process.exit(0);
-          } else {
-            // Something answered on the port but it is not a healthy daemon.
-            retryListen();
-          }
-        })
-        .catch(() => {
+      // fw#445: adopted only when it proves it holds this HOME's daemon key,
+      // and the pid written is the one the proof covers. Anything else that
+      // answers on the port (another program, a daemon of another HOME, a
+      // build before the key) is never written into daemon.pid.
+      void probePortHolder(daemonKey, DAEMON_HOST, DAEMON_PORT, 1000).then((holder) => {
+        if (!holder.answered) {
           // Nothing answered (timeout / refused) — the holder is not a daemon.
           retryListen();
-        });
+          return;
+        }
+        if (holder.proof !== 'valid' || holder.pid === null) return refuseUnverifiedHolder();
+        let adopted = false;
+        let ownerWroteIt = false;
+        try {
+          process.kill(holder.pid, 0);
+          // G2 (task #18): internalToken is null, NOT this process's token
+          // — the holder never knew our token, and writing it would make
+          // a later /shutdown 401 against a healthy daemon. null tells
+          // readers "cannot token-auth; use the pid" (restart's fallback).
+          //
+          // Only into an absent pid file (fw#572): two daemons started at
+          // once (the login entry and a hook at logon) race here. The winner
+          // writes its own pid file, with its token, once it listens; an
+          // adopt that lands after that would replace it with this tokenless
+          // one, and no newer build could take that daemon over again.
+          if (
+            writeFileIfAbsentSync(
+              DAEMON_PID_FILE,
+              JSON.stringify({
+                pid: holder.pid,
+                port: DAEMON_PORT,
+                internalToken: null,
+                autoStarted,
+              }),
+              { mode: 0o600 }
+            )
+          ) {
+            adopted = true;
+          } else {
+            ownerWroteIt = true;
+          }
+        } catch {}
+        if (ownerWroteIt) {
+          logDaemonStartup(
+            'port-in-use',
+            `the daemon on :${DAEMON_PORT} wrote its own pid file meanwhile; left as it is`
+          );
+          recordStartupState('ok-elsewhere');
+          process.exit(0);
+          return;
+        }
+        // The two outcomes here are NOT the same, and recording them
+        // identically is how a silent failure loop gets built:
+        if (adopted) {
+          // A healthy daemon owns the port and the pid file now names it.
+          logDaemonStartup('port-in-use-orphan', `adopted the daemon already on :${DAEMON_PORT}`);
+          recordStartupState('ok-elsewhere');
+        } else {
+          // The holder proved the key but its pid is not ours to signal, or
+          // the pid file could not be written: every pid-file-based command
+          // keeps reporting "not running" while each new start exits 0 here.
+          // That loop is invisible unless it is recorded as the failure it is.
+          logDaemonStartup(
+            'orphan-unidentified',
+            `healthy daemon on :${DAEMON_PORT} could not be identified — no pid file written`
+          );
+          recordStartupState(
+            'failed',
+            'orphan-unidentified',
+            `a healthy daemon is running on :${DAEMON_PORT} but its process could not be identified, so node9 cannot track it — restart it with: node9 daemon --background`
+          );
+        }
+        process.exit(0);
+      });
       return;
     }
     logDaemonStartup('bind-failed', e.message);
@@ -1587,11 +1872,19 @@ export function startDaemon(): void {
     });
   }
 
-  server.listen(DAEMON_PORT, DAEMON_HOST, () => {
-    // NB: the orphan-adopt write above deliberately does NOT stamp version/
-    // buildId — the adopter is not the holder, and stamping the adopter's
-    // identity onto a foreign daemon's pidfile would lie about which code is
-    // serving (the same class of bug as the fabricated internalToken, G2).
+  // SIGTERM (`node9 daemon stop`, systemd, launchd), SIGINT (Ctrl-C on a
+  // foreground daemon) and SIGHUP (its terminal closed) used to end the
+  // process without the 'exit' event, so the activity socket and its per-HOME
+  // directory stayed behind. They now leave through process.exit(), which
+  // runs the 'exit' clean-up once.
+  if (!daemonSignalHandlersRegistered) {
+    markSignalHandlersRegistered();
+    process.once('SIGTERM', () => process.exit(0));
+    process.once('SIGINT', () => process.exit(130));
+    process.once('SIGHUP', () => process.exit(129));
+  }
+
+  const writeOwnPidFile = (): void =>
     atomicWriteSync(
       DAEMON_PID_FILE,
       JSON.stringify({
@@ -1601,10 +1894,31 @@ export function startDaemon(): void {
         autoStarted,
         version: CURRENT_BUILD.version,
         buildId: buildIdString(CURRENT_BUILD),
+        ...(entry !== undefined && { entry }),
         startedAt,
+        // Where the hook sends activity lines (activity-socket-ownership).
+        activitySocket: getActivitySocketPath(),
       }),
       { mode: 0o600 }
     );
+  server.listen(DAEMON_PORT, DAEMON_HOST, () => {
+    // NB: the orphan-adopt write above deliberately does NOT stamp version/
+    // buildId — the adopter is not the holder, and stamping the adopter's
+    // identity onto a foreign daemon's pidfile would lie about which code is
+    // serving (the same class of bug as the fabricated internalToken, G2).
+    //
+    // The activity socket starts only now, once this process owns the port.
+    // Started earlier, a daemon that then yields or takes over replaced the
+    // live daemon's socket at the same per-HOME path, and its exit removed it.
+    startActivitySocket();
+    writeOwnPidFile();
+    // A socket that had to move on a rebind is named again (only once this
+    // daemon owns the pid file).
+    onActivitySocketPathChange(() => {
+      try {
+        writeOwnPidFile();
+      } catch {}
+    });
     console.error(chalk.green(`🛡️  Node9 Guard LIVE on 127.0.0.1:${DAEMON_PORT}`));
     // Record the SUCCESS, not just the failures. daemon-startup.log is append-only
     // and the auto-start path pipes this process's stderr into it, so without a
@@ -1619,5 +1933,4 @@ export function startDaemon(): void {
   if (watchMode) {
     console.error(chalk.cyan('🛰️  Flight Recorder active — daemon will not idle-timeout'));
   }
-  startActivitySocket();
 }

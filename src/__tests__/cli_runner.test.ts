@@ -101,7 +101,19 @@ describe('getGlobalSettings', () => {
     readSpy.mockImplementation((p) => (String(p) === globalPath ? 'not json' : ''));
     const s = getGlobalSettings();
     expect(s.autoStartDaemon).toBe(true);
-    expect(s.mode).toBe('audit');
+    expect(s.mode).toBe('standard');
+  });
+
+  it('reports the engine default mode when the file states none', () => {
+    // Was 'audit': GET /settings named a mode the engine does not run
+    // (DEFAULT_CONFIG.settings.mode is 'standard').
+    expect(getGlobalSettings().mode).toBe('standard');
+    const globalPath = path.join('/mock/home', '.node9', 'config.json');
+    existsSpy.mockImplementation((p) => String(p) === globalPath);
+    readSpy.mockImplementation((p) =>
+      String(p) === globalPath ? JSON.stringify({ settings: {} }) : ''
+    );
+    expect(getGlobalSettings().mode).toBe('standard');
   });
 });
 
@@ -222,10 +234,18 @@ describe('isDaemonRunning — stale PID file', () => {
   it('returns false when PID file exists but process is dead', () => {
     const pidPath = path.join('/mock/home', '.node9', 'daemon.pid');
     existsSpy.mockImplementation((p) => String(p) === pidPath);
-    // Use PID 999999 which is virtually guaranteed to not exist
     readSpy.mockImplementation((p) =>
       String(p) === pidPath ? JSON.stringify({ pid: 999999, port: 7391 }) : ''
     );
-    expect(isDaemonRunning()).toBe(false);
+    // A constant PID is not "virtually guaranteed" free: on a busy machine with
+    // pid_max 4194304 it exists now and then (fw#411). The probe answers ESRCH.
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => {
+      throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+    });
+    try {
+      expect(isDaemonRunning()).toBe(false);
+    } finally {
+      killSpy.mockRestore();
+    }
   });
 });

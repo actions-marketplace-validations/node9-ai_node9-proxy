@@ -337,7 +337,7 @@ describe.skipIf(process.platform === 'win32')(
       ['key USE through $HOME', () => `ssh -i $HOME/.ssh/id_rsa host`],
       ['key INSTALL through $HOME', () => `cp /tmp/ci_key $HOME/.ssh/id_rsa`],
       ['a reassigned HOME is not the real home', () => `HOME=/tmp/fake; cat $HOME/id_rsa`],
-      ['a genuinely dynamic substitution', () => `cat $(find $HOME/.ssh -name 'id_*')`],
+      ['a genuinely dynamic substitution', () => `cat $(find $HOME/project -name 'id_*')`],
       ['a pattern that mentions the jail', () => `grep -rn "\\.ssh/" $DIR`],
       ['the CI idiom the rejected regex would have hit', () => `cat $TEMPLATE | envsubst > .env`],
     ])('%s still runs', (_label, mk) => {
@@ -345,6 +345,56 @@ describe.skipIf(process.platform === 'win32')(
       keyIn(home);
       const r = probe(home, 'Bash', { command: mk() });
       expect(r.verdict).toBe('allow');
+    });
+
+    // Founder decision 2026-11-21: not resolved, but a listing of ~/.ssh names
+    // nothing except held files, so reading its names is `cat ~/.ssh/*`.
+    it('a listing of ~/.ssh whose names are read is blocked', () => {
+      const { home } = jailedHome();
+      keyIn(home);
+      const r = probe(home, 'Bash', { command: `cat $(find $HOME/.ssh -name 'id_*')` });
+      expect(r.verdict).toBe('block');
+    });
+  }
+);
+
+/**
+ * JAIL-19 at the real gate. The normaliser rewrote a quoted word into its
+ * literal unquoted, so `sed 's/(a)/b/'` became `sed s/(a)/b/`, the rewritten
+ * command no longer parsed, and the jail read nothing: the recorded demo
+ * command masking a Stripe key with sed capture groups was ALLOWED and ran.
+ */
+describe.skipIf(process.platform === 'win32')(
+  'jail gauntlet — JAIL-19: a quoted shell metacharacter does not hide the read',
+  () => {
+    const keyIn = (home: string) => {
+      const ssh = path.join(home, '.ssh');
+      fs.mkdirSync(ssh, { recursive: true });
+      const key = path.join(ssh, 'id_rsa');
+      fs.writeFileSync(key, 'x\n');
+      return key;
+    };
+
+    it('CONTROL: the same pipeline without a paren blocks', () => {
+      const { home } = jailedHome();
+      const r = probe(home, 'Bash', { command: `grep x ${keyIn(home)} | sed 's/a/b/'` });
+      expect(r.verdict, 'without this the rows below prove nothing').toBe('block');
+    });
+
+    it.each([
+      ['a balanced pair in sed', (k: string) => `grep x ${k} | sed 's/(a)/b/'`],
+      [
+        'the recorded masking command',
+        (k: string) => `grep -i stripe ${k} | sed -E 's/=(.{8}).*(.{4})$/=\\1…\\2/'`,
+      ],
+      ['a later statement', (k: string) => `cat ${k}; echo '(a)'`],
+      ['a quoted #', (k: string) => `echo '#'; cat ${k}`],
+      ['a quoted double quote', (k: string) => `echo 'a"b'; cat ${k}`],
+      ['a quoted $(', (k: string) => `echo '$(x'; cat ${k}`],
+    ])('%s blocks', (_label, mk) => {
+      const { home } = jailedHome();
+      const r = probe(home, 'Bash', { command: mk(keyIn(home)) });
+      expect(r.verdict).toBe('block');
     });
   }
 );
@@ -459,18 +509,23 @@ describe('AST tier — Windows path blindness (known gap)', () => {
     ['~/.ssh', 'cat C:\\Users\\x\\.ssh\\id_rsa'],
     ['~/.aws', 'cat C:\\Users\\x\\.aws\\credentials'],
     ['.env', 'cat C:\\proj\\.env'],
-    [
-      'quoted — quotes do not help, POSIX escapes apply inside them too',
-      'cat "C:\\Users\\x\\.ssh\\id_rsa"',
-    ],
   ];
   for (const [label, cmd] of WIN_CASES) {
-    // Body = what SHOULD happen. Marker = it does not yet. Delete the marker
-    // when the parse is fixed; never touch the expectation.
-    it.fails(`a Windows backslash path should be detected: ${label}`, () => {
+    // Closed by fw#372 A7: the jail reads an unquoted drive path as written
+    // (windowsDrivePathSpelling). Marker deleted, expectation untouched, as
+    // the note above prescribes.
+    it(`a Windows backslash path is detected: ${label}`, () => {
       expect(analyzeFsOperation(cmd)?.verdict).toBe('block');
     });
   }
+
+  // Was the fourth `it.fails` case ("quoted: quotes do not help"). Closed by
+  // JAIL-19: the jail reader now parses the RAW command, where the quoted word
+  // keeps its backslashes, instead of a normalised reading that had unquoted
+  // it. Marker deleted, expectation untouched, as the note above prescribes.
+  it('a QUOTED Windows backslash path is detected (closed by JAIL-19)', () => {
+    expect(analyzeFsOperation('cat "C:\\Users\\x\\.ssh\\id_rsa"')?.verdict).toBe('block');
+  });
 
   it('CONTROL: the same Windows path with FORWARD slashes IS detected', () => {
     const r = analyzeFsOperation('cat C:/Users/x/.ssh/id_rsa');
@@ -600,12 +655,14 @@ describe.skipIf(process.platform === 'win32')(
     // knows is exercised at the real gate, so a verb added there gains a row
     // here (the rule the reader and wrapper axes already follow).
     for (const verb of Object.keys(ENGINE_COPY_VERBS).sort()) {
-      it(`shell: \`${verb}\` copying the key is a review`, () => {
+      // A gist is read by whoever has the link: the read's own block.
+      const want = verb.startsWith('gh gist') ? 'block' : 'review';
+      it(`shell: \`${verb}\` copying the key is a ${want}`, () => {
         const { home, key } = builtinJailHome();
         const r = probe(home, 'Bash', { command: sampleCopyCommand(verb, key) });
         expect(r.error, 'spawn must not fail silently').toBeUndefined();
-        expect(r.status, 'a review rides on exit 0').toBe(0);
-        expect(r.verdict, r.stdout).toBe('review');
+        if (want === 'review') expect(r.status, 'a review rides on exit 0').toBe(0);
+        expect(r.verdict, r.stdout).toBe(want);
       });
     }
     it('shell: `sudo cp` of the key is a review (wrapped)', () => {

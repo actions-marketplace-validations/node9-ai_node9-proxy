@@ -52,10 +52,12 @@ import { authorizeHeadless, _resetConfigCache } from '../core.js';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-function mockProjectConfig(config: object) {
-  const projectPath = path.join(process.cwd(), 'node9.config.json');
-  existsSpy.mockImplementation((p) => String(p) === projectPath);
-  readSpy.mockImplementation((p) => (String(p) === projectPath ? JSON.stringify(config) : ''));
+// The machine owner's config: a project file may only add protection
+// (node9Firewall#445 item 2), so the mode and the rules are stated at home.
+function mockUserConfig(config: object) {
+  const userPath = path.join('/mock/home', '.node9', 'config.json');
+  existsSpy.mockImplementation((p) => String(p) === userPath);
+  readSpy.mockImplementation((p) => (String(p) === userPath ? JSON.stringify(config) : ''));
 }
 
 // Constructed at runtime so the literal never appears in source — avoids
@@ -95,7 +97,7 @@ beforeEach(() => {
 
 describe('observe mode — always approves', () => {
   it('approves a normal tool call with no rule match', async () => {
-    mockProjectConfig(BASE_OBSERVE_CONFIG);
+    mockUserConfig(BASE_OBSERVE_CONFIG);
 
     const result = await authorizeHeadless('Bash', { command: 'npm install' });
 
@@ -104,7 +106,7 @@ describe('observe mode — always approves', () => {
   });
 
   it('approves even when a smart rule would hard-block in standard mode', async () => {
-    mockProjectConfig(BLOCK_RULE_CONFIG);
+    mockUserConfig(BLOCK_RULE_CONFIG);
 
     const result = await authorizeHeadless('Bash', { command: './deploy.sh --env=production' });
 
@@ -112,7 +114,7 @@ describe('observe mode — always approves', () => {
   });
 
   it('never starts the race engine (no registerDaemonEntry) even when a rule would block', async () => {
-    mockProjectConfig(BLOCK_RULE_CONFIG);
+    mockUserConfig(BLOCK_RULE_CONFIG);
 
     await authorizeHeadless('Bash', { command: './deploy.sh' });
 
@@ -122,7 +124,7 @@ describe('observe mode — always approves', () => {
 
 describe('observe mode — would-block tagging', () => {
   it('sets observeWouldBlock when a block rule matches', async () => {
-    mockProjectConfig(BLOCK_RULE_CONFIG);
+    mockUserConfig(BLOCK_RULE_CONFIG);
 
     const result = await authorizeHeadless('Bash', { command: './deploy.sh --env=production' });
 
@@ -131,7 +133,7 @@ describe('observe mode — would-block tagging', () => {
   });
 
   it('does not set observeWouldBlock when no rule matches', async () => {
-    mockProjectConfig(BLOCK_RULE_CONFIG);
+    mockUserConfig(BLOCK_RULE_CONFIG);
 
     const result = await authorizeHeadless('Bash', { command: 'npm test' });
 
@@ -140,7 +142,7 @@ describe('observe mode — would-block tagging', () => {
   });
 
   it('includes blockedByLabel and ruleHit when a named rule would block', async () => {
-    mockProjectConfig(BLOCK_RULE_CONFIG);
+    mockUserConfig(BLOCK_RULE_CONFIG);
 
     const result = await authorizeHeadless('Bash', { command: './deploy.sh' });
 
@@ -152,7 +154,7 @@ describe('observe mode — would-block tagging', () => {
 
 describe('observe mode — DLP in observe', () => {
   it('approves a call containing a secret but marks it as would-block', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'observe', approvalTimeoutMs: 100 },
       policy: { dlp: { enabled: true } },
     });
@@ -167,7 +169,7 @@ describe('observe mode — DLP in observe', () => {
   });
 
   it('approves a clean call with DLP enabled', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'observe', approvalTimeoutMs: 100 },
       policy: { dlp: { enabled: true } },
     });
@@ -179,52 +181,29 @@ describe('observe mode — DLP in observe', () => {
   });
 });
 
-describe('observe mode vs audit mode', () => {
-  it('audit mode does not set observeWouldBlock or ruleHit even when a rule matches', async () => {
-    mockProjectConfig({
-      settings: { mode: 'audit', approvalTimeoutMs: 100 },
-      policy: {
-        smartRules: [
-          {
-            name: 'block-deploy',
-            tool: 'Bash',
-            conditions: [{ field: 'command', op: 'matches', value: './deploy.sh' }],
-            verdict: 'block',
-          },
-        ],
+// The protection levels (node9Firewall#385): Audit is observe's new name.
+// Before the levels, `audit` was a second log-only mode that hid the rule a
+// call would have hit; both now record the same would-block.
+describe('audit is observe', () => {
+  const policy = {
+    smartRules: [
+      {
+        name: 'block-deploy',
+        tool: 'Bash',
+        conditions: [{ field: 'command', op: 'matches', value: './deploy.sh' }],
+        verdict: 'block',
       },
-    });
+    ],
+  };
 
-    const result = await authorizeHeadless('Bash', { command: './deploy.sh' });
-
-    expect(result.approved).toBe(true);
-    expect(result.observeWouldBlock).toBeFalsy();
-    expect(result.ruleHit).toBeUndefined();
-  });
-
-  it('observe mode surfaces ruleHit; audit mode does not', async () => {
-    const policy = {
-      smartRules: [
-        {
-          name: 'block-deploy',
-          tool: 'Bash',
-          conditions: [{ field: 'command', op: 'matches', value: './deploy.sh' }],
-          verdict: 'block',
-        },
-      ],
-    };
-
-    mockProjectConfig({ settings: { mode: 'observe', approvalTimeoutMs: 100 }, policy });
-    const observeResult = await authorizeHeadless('Bash', { command: './deploy.sh' });
-    _resetConfigCache();
-
-    mockProjectConfig({ settings: { mode: 'audit', approvalTimeoutMs: 100 }, policy });
-    const auditResult = await authorizeHeadless('Bash', { command: './deploy.sh' });
-
-    expect(observeResult.approved).toBe(true);
-    expect(observeResult.ruleHit).toBe('block-deploy');
-
-    expect(auditResult.approved).toBe(true);
-    expect(auditResult.ruleHit).toBeUndefined();
+  it('audit and observe both approve and surface the would-block', async () => {
+    for (const mode of ['observe', 'audit']) {
+      _resetConfigCache();
+      mockUserConfig({ settings: { mode, approvalTimeoutMs: 100 }, policy });
+      const result = await authorizeHeadless('Bash', { command: './deploy.sh' });
+      expect(result.approved, mode).toBe(true);
+      expect(result.observeWouldBlock, mode).toBe(true);
+      expect(result.ruleHit, mode).toBe('block-deploy');
+    }
   });
 });

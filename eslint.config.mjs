@@ -10,11 +10,36 @@ export default tseslint.config(
     },
   },
   {
+    // Patterns the AGENT wrote never reach picomatch: it backtracks without
+    // bound on extglob and brace patterns (measured on 4.0.7), and
+    // a hook that does not return fails open (node9Firewall#509). The jail and
+    // the file gate match them with shell/glob-match.ts.
+    files: ['packages/policy-engine/src/shell/**', 'packages/policy-engine/src/files/**'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            {
+              name: 'picomatch',
+              message:
+                'Agent-written patterns go through shell/glob-match.ts (compileGlob), never picomatch.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
     ignores: [
       // The GitHub Action's gate/comment script: plain CommonJS run by `node`
       // from action.yml, outside the TS build. Covered by its own selftest
       // (src/__tests__/action-comment.integration.test.ts).
       'comment.js',
+      // The Action's upload script, same shape; covered by
+      // src/__tests__/action-upload.test.ts.
+      'upload.js',
+      'resolve-version.js',
       'dist/**',
       'node_modules/**',
       'coverage/**',

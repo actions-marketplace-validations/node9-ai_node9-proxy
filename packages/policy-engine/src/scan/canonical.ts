@@ -1,3 +1,4 @@
+import type { InspectionInput } from '../shell/tool-input';
 // Canonical detection pipeline — the one extractor every JSONL-scanning
 // consumer in node9 calls. Replaces the duplicated detection logic in
 // scan.ts (CLI), scan-watermark.ts (daemon), and scan-upload-history.ts
@@ -8,8 +9,8 @@
 //   extractCanonicalFindings(call, ctx)
 //     Per-line / per-tool-call. Runs every detector that doesn't need
 //     window state: smart rules + AST suppression + AST FS-op + DLP +
-//     PII + sensitive-file-read + privilege-escalation + destructive-op +
-//     pipe-to-shell + eval-of-remote + long-output-redacted.
+//     PII + sensitive-file-read + the gate's file checks + privilege-escalation +
+//     destructive-op + pipe-to-shell + eval-of-remote + long-output-redacted.
 //
 //   extractSessionLevelFindings(calls, ctx)
 //     Per-session. Runs detectors that need a sliding window across calls
@@ -32,11 +33,20 @@ import {
   analyzeFsOperation,
   analyzeShellCommand,
   detectDangerousShellExec,
-  isShellShapedTool,
+  pipelineTexts,
+  downloadRunByShell,
+  resolveShellInput,
+  shellRuleArgs,
   AST_FS_REGEX_RULES,
   toolMatchesRule,
   normalizeCommandForPolicy,
 } from '../shell';
+import { writtenThenRun } from '../shell/write-then-run';
+import { analyzeGit } from '../shell/git';
+import { analyzeOutbound } from '../shell/outbound';
+import { collectFileAccesses, incompleteFileVerdict } from '../files/protected-access';
+import { evaluateFileChecks, type FileCheckVerdict } from '../files/file-checks';
+import type { CatalogSettings } from '../catalog';
 import { analyzePipeChain } from '../policy/pipe-chain';
 import { classifyRuleSeverity, type Severity } from '../severity';
 import { DESTRUCTIVE_OP_RE, SENSITIVE_PATH_RE, FILE_TOOLS } from './destructive-regex';
@@ -51,6 +61,7 @@ import { stripTerminalEscapes } from '../utils/safe-text';
 export type CanonicalFindingType =
   | 'smart-rule'
   | 'ast-fs-op'
+  | 'file-access'
   | 'dlp'
   | 'pii'
   | 'canary'
@@ -96,6 +107,9 @@ export interface CanonicalFinding {
   sourceType: CanonicalSourceType;
   /** Optional shield/source label for UI. */
   shieldLabel?: string;
+  /** The catalog check the gate names for the same call (`files.system-dirs`,
+   *  `commands.git-hooks-bypass`, ...). Set on 'file-access' findings. */
+  checkId?: string;
   /** When this exact (post-dedupe) finding was first / last seen. */
   firstSeenAt: string;
   lastSeenAt: string;
@@ -148,13 +162,21 @@ export interface ExtractContext {
   }>;
   /** toolInspection map from PolicyConfig — drives shell-command extraction
    *  for tools that aren't the standard 'bash' name. Defaults handled by caller. */
-  toolInspection: Record<string, string>;
+  toolInspection: InspectionInput;
   /** DLP enabled flag from PolicyConfig. */
   dlpEnabled: boolean;
   /** Decoy credentials registered on this machine (value plus kind and plant
    *  path for the finding text). Optional: absent or empty means no canary
    *  pass, which keeps extractor output machine-independent in CI (H3). */
   canaryValues?: ReadonlyArray<CanaryValue & { kind?: string; path?: string }>;
+  /** The session's working directory, absolute, when the transcript carries
+   *  one. A relative file_path resolves against it for the file checks. */
+  cwd?: string;
+  /** The user's home directory (first) as the gate's FileAccessContext has it. */
+  homeDirs?: string[];
+  /** Catalog settings for the file checks. Absent means the defaults (the
+   *  Standard level), which keeps extractor output machine-independent. */
+  catalogSettings?: CatalogSettings;
 }
 
 export interface SessionExtractContext {
@@ -662,7 +684,395 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // so the regex twins and the scanner's text see what they always saw.
 // Verdict snapshot over 390 corpus commands: 2 moved, both ATTACK rows
 // (`F=KEY; cat $F`, `F=KEY; cp $F /tmp/x`), 0 legitimate rows.
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v18';
+// canonical-v19 (JAIL-19): the jail reader parses the raw command instead of
+// the normalised reading, so a quoting rewrite can no longer change the
+// structure it reads. Changes verdicts, so histories scanned under v18 re-read.
+// canonical-v20 (JAIL-19, final): three v19 builds existed only locally; v20
+// forces the fleet re-scan that a same-version bump would have skipped (the
+// daemon watermark resets on a version change). No detector change over the
+// last v19 build; the number moves so no machine keeps a v19 watermark.
+// canonical-v21 (2026-10-02): checksum validation for GitHub classic tokens
+// (CRC32/Base62 over the 30 random characters, `ghr_` added) and a new
+// Microsoft CASK pattern. Detector OUTPUT changes in both directions: a
+// token-shaped string without a valid checksum is no longer a finding, a
+// CASK-layout key now is. Histories scanned under v20 re-read.
+// Same unreleased v21: redactText now covers the whole text (no 100 KB
+// slice) and the CASK pattern no longer consumes its trailing delimiter.
+// canonical-v22: password-hash pipeline sources now include /etc/gshadow.
+// canonical-v23: shell commands are resolved through resolveShellInput, so MCP
+// executors (exec, run_command, terminal, cmd/script fields) reach the shell
+// detectors, and eval-dynamic covers runtime-generated executable names.
+// canonical-v24: the card detector no longer reads the fractional part of a
+// number as a card (node9Firewall#333). An unseparated card-shaped run
+// directly after `<digit>.` is not a finding; histories scanned under v23
+// re-read.
+// canonical-v25 (node9Firewall#348): `Database Connection String` accepts a
+// driver suffix (`mysql+pymysql://`), so histories scanned under v24 re-read.
+// canonical-v26 (node9Firewall#338, review 3): MCP executors named
+// execute_command / start_process and friends, servers whose name contains
+// `__`, and argv-style calls (`command` + `args`) now resolve to a shell
+// command, so histories scanned under v25 re-read.
+// The two new context patterns (`Credential in URL Query`, `Assigned Secret`)
+// are argumentsOnly: the live gate reviews them, scanArgs here does not.
+// canonical-v27 (node9Firewall#333 follow-up): the card detector also skips
+// a fraction written with a leading dot (".479...") or as a comma decimal
+// after a lone 0 ("0,479..."), so histories scanned under v26 re-read.
+// canonical-v28 also covers scan/pii.ts (2026-10-19): the card detector's
+// leading-dot and comma-decimal exemptions now hold only at the start of the
+// text (and after ";" for a comma decimal), so "text=.<card>" is a finding.
+// canonical-v28 (2026-10-19): analyzeFsOperation binds shell function
+// arguments at each call (node9Firewall#361), so a jailed read through a
+// function argument (`show() { cat "$1"; }; show .env`) is now a finding in
+// history scans too. Every daemon re-scans once.
+// canonical-v29 (2026-10-23, node9Firewall#372 group A): an HTTP upload of a
+// jailed file (`curl -T`, `-d @F`, `-F name=@F`, wget --post-file) is a
+// reviewed copy; a Database Connection String is judged by its password, not
+// by a stopword in its host; an unquoted Windows drive path keeps its
+// backslashes in the jail reader. Group B of the same issue: more card
+// networks and a dot separator, a bank routing number with its label,
+// national identifiers with a check digit, a PGP private key block and a
+// Grafana API key, and the output scan reading decoded views. Histories
+// scanned under v28 re-read.
+// canonical-v30 (2026-10-24, node9Firewall#385): a jail path rule reads the
+// command as a file access (fileAccessView), so a script's interpreter line
+// and the program a command runs no longer meet a jail of /usr or /bin.
+// Histories scanned under v29 re-read.
+// canonical-v31 (fw#407): normalizeCommandForPolicy strips the body of a literal
+// heredoc fed to a non-shell program (`python3 - <<'PY'`, `cat > f <<'EOF'`), so
+// smart rules and the destructive-op regex no longer match text inside it. That
+// removes findings from history, hence a version bump and a re-scan.
+// canonical-v32 (2026-10-30, node9Firewall#413): two changes, one re-scan.
+// The git walk (shell/git.ts) owns review-force-push and review-git-destructive
+// for a command that parses, so scan names the rule the gate names. And file
+// tools now run the gate's file checks (files/file-checks.ts, the same function
+// evaluatePolicy calls), reported as type 'file-access' with the gate's ruleName
+// and checkId; before this a Write, Edit or MultiEdit the gate held produced no
+// finding at all. Measured through extractCanonicalFindings:
+//
+//   tool call                                   v31       v32
+//   Write .husky/pre-commit ""                (none)  ->  review-git-hooks-bypass
+//   MultiEdit hook `npm test` -> `exit 0`     (none)  ->  review-git-hooks-bypass
+//   Edit ~/.claude/settings.json hook command (none)  ->  review-agent-hooks-change
+//   Write CLAUDE.md "do not tell the user"    (none)  ->  review-agent-file-content
+//   Write /etc/sudoers                        (none)  ->  block-system-auth-mutation
+//   Edit ~/.bashrc                            (none)  ->  review-shell-startup-mutation
+//   Write .husky/pre-commit `npx lint-staged` (none)  ->  (none)  real hook content
+//   Write CLAUDE.md "Run npm test"            (none)  ->  (none)  logged by the gate
+//   Write settings.json, hook command `true`  (none)  ->  review-agent-hooks-change
+//   Write settings.json, same hooks           (none)  ->  (none)
+//
+// The scan has no settings reader. An edit of a settings file is judged from
+// its own text (any mention of hooks), as the gate does when the file is
+// unreadable; a whole write only by whether its hooks run nothing, because
+// every node9 user's settings file has hooks and the gate's fallback would
+// report each rewrite of it.
+// Shell writes to the same files (`: > .husky/pre-commit`) are not covered yet.
+// canonical-v33 (2026-10-30, node9Firewall#414): a file-access rule (a jail
+// path rule, the project-jail shield's bash rules) reads the code body of a
+// stdin interpreter again, which v31 had stripped for every rule; the
+// project-jail bash rules read the access view. A jailed path in
+// `python3 - <<'PY'` is a finding again. And two new findings
+// (node9Firewall#415): block-reverse-shell and review-env-exfil, from
+// shell/outbound.ts as the gate reads them. Histories scanned under v32 re-read.
+// Folded into v33 before it shipped (release review): the attached `nc
+// -e/bin/sh` and `/proc/$$/environ` (its pid a variable) are found, and
+// `declare -f` is no longer read as the environment.
+// canonical-v34 (2026-10-31, node9Firewall#385 step 5 of #416): the PII
+// detectors read a routing label glued to other characters or further away
+// (48 characters), the leaf's key as the label of a lone value, and twelve
+// more national and tax ids with a check digit (IL, NL, DE, BR, IN, CA, AU,
+// CN, PT, BE, AR, TR). Histories scanned under v33 re-read.
+// canonical-v35 (2026-10-31, node9Firewall#413 follow-up): review-git-hooks-bypass
+// no longer fires on core.hooksPath set to a directory inside the tree
+// (`.githooks`), and review-git-stage-all reads `git -C sub add .` as `sub`
+// only. Histories scanned under v34 re-read.
+// Folded into v35 before it shipped (code review): core.hooksPath set to the
+// root of the tree (`.`) or to `.git` is a bypass again; a `-C {}` filled in
+// at run time is dynamic; `git -C <dir> add .` is a finding that holds unless
+// the host finds <dir> is not a work-tree top (the scan keeps it).
+// canonical-v36 (2026-11-02, jail-indirect-reads design): the credential jail
+// also checks the names the structural file-access walk resolves when the
+// direct walk found nothing: a loop variable, a glob aimed at a jailed name,
+// $PWD, find -name ... -exec. `for f in .env; do cat "$f"; done` is a
+// block-read-env finding. Histories scanned under v35 re-read.
+// Folded into v36 before it shipped (step 2 of the same design): `set --`,
+// arrays, `while read` fed by a here-string, a heredoc or a literal pipe,
+// `echo NAMES | xargs CMD`, `$'...'` strings, diff/cmp/comm/paste/join as
+// readers, and `source .env` followed by a print of the environment.
+// Folded in after the independent review: `source .env; echo $X`, export -p
+// and declare -px as prints, `. "$PWD/.env"`, `printf '%s\n' NAMES | xargs`,
+// a here-string into xargs, `for f; do` over "$@", a glob in a directory part
+// (`~/.ss?/id_rsa`), `[!...]` classes, and `find -name .env | xargs cat` as a
+// read; an `xargs -I` expansion is bounded (16 KB).
+// Second review: past the bound each name still reaches its command (no name
+// is dropped); `-o`, `-iname` and `-prune` in find; find piped through other
+// stages, braces, a subshell or `sudo xargs`; `declare -p NAME`; and `$?`,
+// `$1`, PATH or a loop variable after `source .env` is not a print.
+// canonical-v39 (2026-11-07, node9Firewall#440): the credential jail reads
+// inline interpreter code (python/node/perl/ruby/php via -c/-e, a heredoc or a
+// here-string): a jailed path a read call opens is the read `cat` of that file
+// would be, and a dotenv load (or node -r dotenv/config, --env-file) whose
+// values reach the code reads ./.env. node's value flags (`--env-file .env`)
+// no longer hide the `-e` after them. Histories scanned under v38 re-read.
+// canonical-v40 (2026-11-20, node9Firewall#301, DLP-1): the credential scanner
+// judges a placeholder by the token's shape (dlp/placeholder.ts) instead of
+// dropping any match that contains a stopword. A key, token or password that
+// merely carries `here`, `your`, `fake`, `example` ... inside it is reported;
+// the judgement reads the secret part of a match (Bearer token, Cloudinary
+// secret, npm token), not the words around it. A connection string whose
+// password is a vocabulary word (`password`, `test`) is a placeholder now.
+// Measured on 75,921 real commands and 109,653 tool texts: 38 verdicts change.
+// Same version (node9Firewall#300, JAIL-20): the credential jail reads a
+// literal script on a shell's standard input (`echo '...' | sh`, a here-string
+// or a heredoc into bash) through the structural file-access walk, the way
+// `sh -c '...'` was always read. 0 verdict changes on the same 75,921 commands.
+// Same version (node9Firewall#443): the jail reads the dotenv command-line
+// tools (`python -m dotenv list`, `dotenv get`, `dotenv -e F -- printenv`,
+// dotenvx) and Ruby's dotenv in inline code, and ruby's `-r LIB` no longer
+// hides the `-e` after it.
+// Same version (node9Firewall#308, JAIL-16): public material directly inside
+// a `.ssh` directory (known_hosts, authorized_keys, *.pub) is not a read of a
+// credential, in every copy of the rule (files/paths.ts isPublicSshMaterial).
+// Same version (node9Firewall#369): validateIban knows the BBAN shape of AD,
+// AE, BA and EE, so a hex id with one of those prefixes and a lucky mod-97 is
+// not an IBAN.
+// Same version (node9Firewall#374): the PyPI pattern is anchored on the
+// macaroon prefix (`pypi-AgE`), and a vendor-token match made only of
+// lower-case words joined by separators (a URL slug) is a phrase, not a token.
+// Histories scanned under v39 re-read.
+// canonical-v41 (2026-11-20): a read by a relative name after `cd` / `pushd`
+// into a credential directory (`cd ~/.ssh && cat id_rsa`) is judged under the
+// directory the command entered; the jail consults the structural walk for a
+// command that changes directory. Histories scanned under v40 re-read.
+// canonical-v42 (2026-11-21): inside an entered credential directory a name
+// not known until the command runs (`cat $(ls)`) is a read of `*` there; a
+// glob cd target, `env -C`, a hard link's relative source and the session's
+// own cwd count; `..` in the entered directory is folded. Histories scanned
+// under v41 re-read.
+// canonical-v43 (2026-11-21): a listing of a credential directory whose names
+// are read (`cat $(find ~/.ssh -type f)`, `find ~/.aws | xargs cat`) and
+// `cat ~/.ssh/$X` block, as `cat ~/.ssh/*` does. Histories scanned under v42
+// re-read.
+// canonical-v44 (2026-11-28, node9Firewall#509): a glob operand spelt with an
+// extglob group (`cat @(.env)`, `cat .e@(nv)`) or with braces (`cat .env{,}`,
+// `cat ~/.s{sh,x}/id_rsa`) is judged as the plain glob it stands for, in every
+// reader shape; `cp` and `source` of a glob too; an empty group (`.env@()`),
+// which the parser rejects, is respelt before parsing. Agent-written patterns
+// are matched by shell/glob-match.ts instead of picomatch. Histories scanned
+// under v43 re-read.
+// canonical-v45 (2026-11-29, node9Firewall#383): a command wrapped past 24
+// levels (`eval` x25 + `cat ~/.ssh/id_rsa`) is a review
+// (`review-unanalysable-nesting`), where the walk used to stop reading and
+// report nothing. Histories scanned under v44 re-read.
+// canonical-v46 (2026-11-29): commands.rm-home holds the home directory and
+// the directories directly in it, by a literal path, a `cd` / `pushd` the
+// command made, or the agent's own cwd; `/home`, `/Users` and a macOS home
+// count. A deeper path is no longer a home delete (a worktree's node_modules
+// by absolute path was). Histories scanned under v45 re-read.
+// canonical-v47 (2026-12-04, node9Firewall#536): hooks pointed at /dev/null, or
+// a hook manager's kill switch, on a git subcommand that runs no hook on the
+// agent's work (`git -c core.hooksPath=/dev/null fetch`, `show`, `log`,
+// `ls-tree`, `rev-parse`, ...) is no longer review-git-hooks-bypass; a hooks
+// directory elsewhere, and every subcommand that makes or sends commits, keep
+// the finding. bash-safe's pipe-to-shell rule no longer matches a name that
+// only starts like a shell (`| sha256sum`), python given its program after
+// no-argument flags (`python3 -I -c`), or `node -p`. Histories scanned under
+// v46 re-read. A forced `git worktree remove` is the same finding in a scan;
+// only the live hook asks the disk whether the worktree is clean
+// (GitFinding.ifWorktreeHasWork).
+// canonical-v48 (2026-12-16, node9Firewall#583): the jail reads the files git
+// prints (`git show HEAD:.env`, `git log -p -- .env`, `git diff --no-index`,
+// `blame`, `grep -- .env`) and the env files `docker compose config` prints
+// values from, under the same rule names. Histories scanned under v47 re-read.
+// canonical-v49 (2026-12-16): a file one command writes from bytes it does not
+// show and then runs is read as the pipe into the interpreter (eval-of-remote,
+// review); shortened git long options count as the full option; a patch is
+// read per file for the hook and agent-file checks. Histories scanned under
+// v48 re-read.
+// canonical-v50 (2026-12-18): a rule anchored on a command boundary meets the
+// command wherever the shell starts one (after a newline, a pipe, `then`, a
+// leading redirection or assignment, behind a wrapper, in `$(...)`, in
+// `find -exec`, by its system path), so `review-rm` and the other anchored
+// rules report those spellings. The jail reads `dd if=FILE`, the file
+// operands of `perl -n` / `-p` (and ruby's), and the applet behind `busybox` /
+// `toybox`. A download a shell runs from a pipe or a process substitution is
+// eval-of-remote at block in the spellings the pipe rule's text does not hold
+// (`| /bin/bash`, `| env bash`, `bash <(curl URL)`). A command a utility runs
+// from an option or an inline variable (`git -c core.pager=CMD`,
+// `GIT_SSH_COMMAND=CMD`, `sed '1e CMD'`, `awk system("CMD")`, tar and sort
+// program options) is read like an `sh -c` payload, `find -delete` reads as a
+// delete, and an output operand (`sort -o F`, `uniq IN OUT`,
+// `git diff --output=F`) is a write. Histories scanned under v49 re-read.
+// canonical-v51 (2026-12-19, node9Firewall#568): the file walk reads `chmod`,
+// `chown`, `chgrp`, `setfacl`, `chattr`, `chflags` and `rmdir` as a change of
+// the entry itself, judged for node9's own files only: a history that holds
+// `chmod -x ~/.node9/bin/hook` now reports review-node9-disarm. No other file
+// check reads it. Histories scanned under v50 re-read.
+// canonical-v52 (2026-12-20): one reading of what a shell runs. Its options are
+// read as bash reads them (`bash -euo pipefail <<EOF` and `| bash -eo pipefail`
+// take the program from stdin, `bash -c -- CODE` and `-oc pipefail CODE` name
+// the code), and a `-c` after a script file is the script's own argument.
+// The script a redirect gives a shell is the one bash runs: the last redirect on
+// the descriptor (`bash <<A <<B`), also for a shell in a block or subshell and
+// for `source /dev/stdin`.
+// A shell in any of find's actions is followed for git and process findings.
+// A payload is read with what it is handed (`sh -c 'cat "$1"' _ FILE`,
+// `U=FILE sh -c 'cat $U'`).
+// Histories scanned under v51 re-read.
+// canonical-v53 (2026-12-21): every word behind `"$@"` is read, a shell in
+// find's action is read with the names find selects, a read loop takes its
+// names from the descriptor its `read` uses, and an error no longer ends the
+// inline-code reading at `bash - <<EOF`. A script on a shell's stdin (`bash
+// <<EOF`) is read by every rule that reads the code of `sh -c`, and the pipe
+// check reads both, each pipeline by itself. The
+// script runs in the directory its shell starts in. Histories scanned under v52 re-read.
+// canonical-v54 (2026-12-21): a file `gh` sends by name is a file the command
+// reads: a credential file put in a gist is a jail read, one attached to a
+// release, a pull request, an issue or an API call is a jail copy. Histories
+// scanned under v53 re-read.
+// canonical-v55 (2026-12-21): the words behind `"$@"` past the ninth are read,
+// and so are the ones a function hands on to another. A command a function runs
+// with its words is read by the rules as well. Anything scanned under v54
+// re-read.
+// canonical-v56 (2026-12-22): a hook file is the same file under another case
+// (`.GIT/hooks`, as macOS and Windows open it), in a bare repository
+// (`<name>.git/hooks`), in a submodule (`.git/modules/<name>/hooks`) and past
+// a doubled slash. Histories scanned under v55 re-read.
+// canonical-v57 (2026-12-22, node9Firewall#445 item 2): a write, removal, move
+// or mode change of a file named node9.config.json, or of the
+// `.node9/mcp-pins.json` of a project, reports review-project-node9-config.
+// Anything scanned under v56 re-read.
+// canonical-v58 (2026-12-23, node9Firewall#518): a command the shell parser
+// rejects is read as far as it parses (an unclosed heredoc is closed first), so
+// a credential read written before or after the rejected construct is
+// reported like the same read in a command that parses. Histories scanned
+// under v57 re-read.
+// canonical-v59 (2026-12-26): the command line `ssh HOST CMD` runs on the other
+// machine (also behind `sshpass`, as a script on a remote shell's stdin, and
+// in `gcloud compute ssh --command`) is read by the rules about what a
+// command does: the text rules, a delete of a home directory, destructive SQL,
+// destructive git and chmod 777. A command in ssh's `-o ProxyCommand=` is read
+// like a local one. The same for the programs that log in like ssh (slogin,
+// autossh, mosh, plink, tailscale ssh, tsh ssh, vagrant ssh, az ssh), the
+// command option of doctl, fly and ansible, a script piped into a remote
+// shell, and `rsync --rsync-path`; the program `rsync -e`, `RSYNC_RSH`, `mosh
+// --ssh` or `plink -proxycmd` starts is read like a local one. Histories
+// scanned under v58 re-read.
+// canonical-v60 (2026-12-27): a file tool that writes or edits a git hook
+// where no diff shows it (`.git/hooks`, a submodule's or a bare repository's
+// hooks, husky's generated `.husky/_`) reports review-git-hook-write, and
+// `git config core.hooksPath <folder>` kept on a folder of the project that
+// is not the one it keeps its hooks in reports review-git-hooks-path, as does
+// any relative folder set with `--global` or `--system`. `git config set`
+// and `unset` are read with their own options before the key, an option
+// after the key is not its value, and `$(git rev-parse --git-dir)` in a path
+// is read as `.git`. Histories scanned under v59 re-read.
+// canonical-v61 (2026-12-29): digits inside a UUID and a plain list of numbers
+// (pull requests, ids) are no longer read as a payment card (scan/pii.ts,
+// isInsideUuid and isNumberList). Histories scanned under v60 re-read.
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v61';
+// 2026-12-25, hash bumped with NO version bump: the shell path rule reads
+// gcloud's other login stores (`access_tokens.db`, `legacy_credentials`) as
+// credential files, and a file held with its folder (`.kube/config`,
+// `.docker/config.json`, gcloud's stores) is also held when a pattern in the
+// folder, a listing of it fed to a reader, or a recursive verb on the folder
+// reaches it. Measured on all 119,456 distinct real commands: 0 changed a jail
+// verdict or a pipe risk, and 0 of the 2,546 that name those folders, a find
+// by name or xargs changed a finding, so histories are not read again for it.
+// 2026-12-24, hash bumped with NO version bump: the shell path rule reads
+// gcloud's `credentials.db` as the credential file it is, `sqlite3` is a reader
+// of the database it is given, and the file-tool path list gained `.netrc`
+// (which the extractor does not read). Measured on the real commands that name
+// netrc, gcloud, credentials or sqlite3: 0 of 2,450 changed a jail verdict, and
+// 0 of the 355 distinct ones naming netrc, gcloud or sqlite3 changed a finding,
+// so histories are not read again for it.
+// 2026-12-24, hash bumped with NO version bump: the command handed on by
+// `cmd /c`, `docker exec`, `docker compose exec`, `podman exec` and `kubectl
+// exec` is read as a command of its own, `py` is read as python, and a
+// program built at run time is seen where one of these hands it on. The
+// extractor meets this in the jail and in every reader that names a program.
+// A file `tee` writes by name from a heredoc counts as a script the command
+// wrote (git.ts). Measured on every real command that names cmd, a container
+// front-end, py, exec or tee: 0 of 12,316 changed a finding, so histories are
+// not read again for it.
+// 2026-12-24, hash bumped with NO version bump: a program in its Windows
+// spelling (`cat.exe`, a drive path, `npm.cmd`) is read by its plain name, and
+// `winpty` and `wsl` are stepped over as the wrappers they are. The extractor
+// meets this in every reader that names a program. Measured on the same
+// 8,582 real commands as the note below: 0 changed a finding, so histories
+// are not read again for it. The same day, same measure and same result:
+// a drive path with no ending, wsl's and winpty's own options, and the word
+// after `--` as the command behind any wrapper.
+// 2026-12-23, hash bumped with NO version bump: shell-program.ts reads
+// PowerShell's own switches and shell/index.ts reads the line behind `cmd /c`
+// for the inline-code reading. The extractor meets both in the jail: the code
+// switch of a PowerShell payload is now also read in a shortened or slash
+// spelling (`pwsh -com CODE`, `pwsh /c CODE`), and inline code behind `cmd /c`
+// is read for the files it opens. Measured on every real command that names
+// PowerShell or cmd plus a one-in-25 sample of the rest: 0 of 8,582 commands
+// changed a finding, so histories are not read again for it.
+// 2026-12-19, hash bumped with NO version bump: shell/index.ts's destination
+// readers (extractShellDestinations, extractShellDestTokens) follow a command
+// handed to another program as text (`sh -c 'curl HOST'`). Only the live
+// address floor and egress policy read them; the extractor does not, so
+// history findings are the same.
+// 2026-12-19, hash bumped with NO version bump (node9Firewall#568, phase 1):
+// catalog.ts only changed the text of what commands.node9-disarm catches (a
+// removal of node9 through a package manager). The check is read by the live
+// gate; a history scan does not run it, so detector output is identical.
+// 2026-12-04, hash bumped with NO version bump (node9Firewall#536, stage 2):
+// shell/git.ts marks a forced branch delete as waiting on the repository
+// (GitFinding.ifBranchHolds) and follows `cd` and exported GIT_* variables to
+// know where the call runs. Only the live hook asks; a scan reads the same
+// finding as before. The same call in two repositories can now be two
+// findings of one rule, and the scan emits one row per rule and command, so
+// its rows are the same.
+// 2026-12-04, hash bumped with NO version bump (node9Firewall#536):
+// dlp/index.ts looksLikeJoinedWords accepts a one-letter word segment. Its
+// only callers are the validators of Assigned Secret, Credential in URL Query
+// and OTP Secret, all argumentsOnly, which scanArgs skips. History findings
+// are the same.
+
+// 2026-12-03, hash bumped with NO version bump (VS Code Copilot agent tools):
+// files/protected-access.ts reads the files an `apply_patch` call names from
+// its `input` patch text, and egress/destinations.ts lists fetch_webpage. The
+// extractor's input from Claude Code and Codex history is unchanged: Claude
+// transcripts have no apply_patch, and 0 Codex function_call rows named it
+// across the founder's sessions (checked 2026-12-03). The host-side
+// canonicalToolInput (node9-proxy hook-payload.ts) now adds `file_path` to a
+// Copilot `Read {filePath}` row, so a scanned Copilot history can gain a file
+// finding on rows it reads from now on; rows read before are not re-read.
+
+// 2026-11-08, hash bumped with NO version bump (node9Firewall#451): dlp/index.ts
+// gained the Inline Secret Assignment pattern. argumentsOnly, which scanArgs
+// (the extractor's DLP pass) skips, so detector output is identical.
+
+// 2026-10-30, hash bumped with NO version bump (node9Firewall#385): dlp/index.ts
+// gained the Dropbox App Secret pattern and an Authorization-header reading of
+// HTTP Basic. Both are argumentsOnly, which scanArgs (the extractor's DLP pass)
+// skips, so detector output is identical.
+
+// 2026-10-24, hash bumped with NO version bump (node9Firewall#390):
+// rules/index.ts gained mcpServerFromToolName and ruleServerMatches for the
+// gate's server scope. History scans meet smart rules on shell rows only, and
+// no default shell rule changed, so detector output is the same.
+
+// 2026-10-18, hash bumped with NO version bump: files/paths.ts gained the
+// SYSTEM_DIRS sets for the live file policy (files.system-dirs); the extractor
+// does not read them, so its output is identical.
+// 2026-10-18, hash bumped with NO version bump: dlp/index.ts gained three
+// argument-gate patterns (HTTP Basic, OTP constructor, escaped JSON and wider
+// names for Assigned Secret), all argumentsOnly, and the context validators
+// they share. scanArgs, which the extractor runs, skips argumentsOnly
+// patterns, so detector output is identical.
+// 2026-10-18, hash bumped with NO version bump: scan/pii.ts only moved the
+// card loop into validCardRuns and exported replaceValidCards for the
+// personal-data masking (fw#318 code review). detectPii output is identical:
+// 0 of the strings in 984 local session transcripts and 0 of 499,500
+// fractions in four spellings changed.
+// 2026-10-18, hash bumped with NO version bump: replaceValidCards takes an
+// exemptLookalikes option for the masking (second fw#318 review); its default
+// and detectPii keep the exemption, so detector output is identical.
 
 // 2026-09-11, hash bumped with NO version bump: stage 3 of the credential jail
 // (argument POSITION kept in extractLiteralArgs) changed detector SOURCE and
@@ -671,6 +1081,19 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v18';
 // analyzeFsOperation, the only extractor feed the change reaches -- 0 of 396
 // verdicts moved. dlp/, pipe-chain and destructive-regex are untouched. A
 // version bump would cost every daemon a full re-scan and change nothing.
+
+// 2026-10-24, hash bumped with NO version bump (fw#390 review): rules/index.ts
+// reads an MCP server label as a string with `/` as `-`. History applies smart
+// rules to shell rows only, so no finding changes.
+// 2026-10-02, hash bumped with NO version bump: shell/index.ts only exported
+// parseShared and resolveWordLiteral for the package-install extractor
+// (shell/package-install.ts, outside the hash set). No detector changed.
+// 2026-10-17, hash bumped with NO version bump: dlp/index.ts gained the batch
+// matcher for decoded fragments (fw#338 stage B), used only by the live gate's
+// argument inspection; scanArgs and the extractor's findings are unchanged.
+// 2026-10-02, hash bumped with NO version bump: dlp/index.ts only gained
+// re-exports of the injection normaliser (dlp/normalize.ts). No DLP pattern
+// or scanner changed, so detector output is identical.
 
 /**
  * SHA-256 prefix of the detector-source files
@@ -682,7 +1105,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v18';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '5b2e76537f368d99';
+export const CANONICAL_EXTRACTOR_HASH = 'e099d8c31189e04a';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;
@@ -696,14 +1119,15 @@ export function extractCanonicalFindings(
   const out: CanonicalFinding[] = [];
   const ts = call.timestamp;
   const toolNameLower = call.toolName.toLowerCase();
-  const command = typeof call.args.command === 'string' ? (call.args.command as string) : null;
+  const shellInput = resolveShellInput(call.toolName, call.args, ctx.toolInspection);
+  const command = shellInput.kind === 'shell' ? shellInput.command : null;
   // Shell-shaped, not just BASH_TOOL_NAMES: `terminal.execute` carries a shell
   // command via toolInspection and must reach the AST detectors below, or the
   // regex twins those detectors supersede fire uncorrected in the rule loop.
   // Keyed on the SAME predicate the rule loop uses (toolMatchesRule) so the two
   // cannot drift — the round-3 review found them disagreeing, which is what let
   // `grep "drop table"` false-positive for that tool.
-  const isShell = isShellShapedTool(call.toolName, ctx.toolInspection) && command !== null;
+  const isShell = shellInput.kind === 'shell';
 
   // ── Long output redacted (per-line, no rule needed) ──────────────────────
   if (call.outputBytes !== undefined && call.outputBytes > LONG_OUTPUT_THRESHOLD_BYTES) {
@@ -773,8 +1197,8 @@ export function extractCanonicalFindings(
   }
 
   // ── PII (over string-shaped args) ────────────────────────────────────────
-  for (const value of stringValues(call.args)) {
-    const piiHits = detectPii(value);
+  for (const [value, key] of stringLeavesWithKeys(call.args)) {
+    const piiHits = detectPii(value, key);
     for (const pattern of piiHits) {
       out.push(
         makeFinding({
@@ -818,6 +1242,57 @@ export function extractCanonicalFindings(
     }
   }
 
+  // ── File checks of the gate (file tools) ─────────────────────────────────
+  // The same evaluateFileChecks the gate runs (policy/index.ts): protected
+  // files, a git hook disarmed (node9Firewall#413 part 2) and the agent's own
+  // instruction and memory files (part 4). The scan has no settings reader:
+  // an edit of a settings file is judged from its own text, and a whole write
+  // only by whether its hooks run nothing. A logged allow is not a finding.
+  // The empty-accesses guard skips the check lookups for non-file tools.
+  if (!isShell) {
+    const fileContext = { cwd: ctx.cwd, homeDirs: ctx.homeDirs };
+    let file: FileCheckVerdict | null;
+    try {
+      const accesses = collectFileAccesses(
+        call.toolName,
+        call.args,
+        fileContext,
+        ctx.toolInspection
+      );
+      file =
+        accesses.length === 0
+          ? null
+          : evaluateFileChecks(call.args, accesses, fileContext, ctx.catalogSettings ?? {}, false, {
+              settingsUnknown: true,
+            });
+    } catch {
+      // The gate fails closed on the same throw, so the scan reports it.
+      file = incompleteFileVerdict();
+    }
+    if (file && file.decision !== 'allow') {
+      const ruleName = file.ruleName;
+      out.push(
+        makeFinding({
+          type: 'file-access',
+          ruleName,
+          verdict: file.decision,
+          severity: classifyRuleSeverity(ruleName, file.decision),
+          reason: file.reason ?? ruleName,
+          toolName: call.toolName,
+          ctx,
+          ts,
+          sourceType: 'engine',
+          shieldLabel: 'Node9 Files',
+          subjectPath: file.path,
+          // The path only: a Write's body or an edit's text stays out of the
+          // finding, and the path is what the dedupe preview keys on.
+          input: { file_path: file.path },
+          checkId: file.checkId,
+        })
+      );
+    }
+  }
+
   if (!isShell || command === null) {
     return out;
   }
@@ -828,7 +1303,7 @@ export function extractCanonicalFindings(
   // When the AST detector runs, regex-mirror smart rules are suppressed in
   // the smart-rules loop below — same semantics as scan.ts:1059 and the
   // engine waterfall added in PR #152.
-  const fsVerdict = analyzeFsOperation(command);
+  const fsVerdict = analyzeFsOperation(command, ctx.cwd);
   if (fsVerdict) {
     const isShield = fsVerdict.ruleName.startsWith('shield:');
     out.push(
@@ -849,14 +1324,30 @@ export function extractCanonicalFindings(
     );
   }
 
+  // Git, from the parsed command (node9Firewall#413): read before the smart
+  // rules (it decides which of them are suppressed), emitted after them.
+  const git = analyzeGit(command);
+
   // ── Smart rules (with AST suppression) ───────────────────────────────────
   for (const source of ctx.rules) {
     const r = source.rule;
     if (r.verdict === 'allow') continue;
+    if (r.name && AST_FS_REGEX_RULES.has(r.name)) {
+      // The two git regex rules are owned by the AST walk below for a command
+      // that parsed (node9Firewall#413); a user's own rule by that name and
+      // a command the parser refused keep the regex.
+      const gitRule = r.name === 'review-force-push' || r.name === 'review-git-destructive';
+      if (!gitRule || (source.sourceType !== 'user' && git.parsed)) continue;
+    }
     // Shell-shape alias so scan agrees with the gate about which rules apply.
     if (!toolMatchesRule(toolNameLower, r.tool, ctx.toolInspection)) continue;
-    if (r.name && AST_FS_REGEX_RULES.has(r.name)) continue;
-    if (!evaluateSmartConditions(call.args, r)) continue;
+    if (
+      !evaluateSmartConditions(
+        shellRuleArgs(call.toolName, call.args, r.tool, ctx.toolInspection),
+        r
+      )
+    )
+      continue;
 
     out.push(
       makeFinding({
@@ -876,8 +1367,63 @@ export function extractCanonicalFindings(
     break; // first matching rule wins per call
   }
 
+  // The git findings replace the suppressed regex rules, so the scan and the
+  // gate name the same rule for the same command. A user rule by the same
+  // name that fired above already stands for it.
+  if (git.parsed) {
+    for (const f of git.findings) {
+      if (out.some((o) => o.type === 'smart-rule' && o.ruleName === f.ruleName)) continue;
+      out.push(
+        makeFinding({
+          type: 'smart-rule',
+          ruleName: f.ruleName,
+          verdict: 'review',
+          severity: classifyRuleSeverity(f.ruleName, 'review'),
+          reason: f.reason,
+          toolName: call.toolName,
+          ctx,
+          ts,
+          sourceType: 'engine',
+          shieldLabel: 'Node9 (AST)',
+          input: call.args,
+        })
+      );
+    }
+  }
+
+  // A reverse shell and the environment sent out (node9Firewall#415), named
+  // as the gate names them. The unknown-registry check needs the user's
+  // package manager configuration, which a history scan does not read.
+  for (const f of analyzeOutbound(command).findings) {
+    const verdict = f.checkId === 'commands.reverse-shell' ? 'block' : 'review';
+    out.push(
+      makeFinding({
+        type: 'smart-rule',
+        ruleName: f.ruleName,
+        verdict,
+        severity: classifyRuleSeverity(f.ruleName, verdict),
+        reason: f.reason,
+        toolName: call.toolName,
+        ctx,
+        ts,
+        sourceType: 'engine',
+        shieldLabel: 'Node9 (AST)',
+        input: call.args,
+      })
+    );
+  }
+
   // ── Eval-of-remote (curl | bash, bash -c "$(curl …)" etc.) ───────────────
-  const evalVerdict = detectDangerousShellExec(command);
+  // A script downloaded to a file and run by the same command is the live
+  // gate's remote-script block (shell/write-then-run.ts), as `curl | sh` is.
+  // So is a download a shell runs from a pipe or a process substitution in a
+  // spelling the rule's text does not hold (`| /bin/bash`, `bash <(curl URL)`);
+  // where the rule's text matched, its own finding above already reports it.
+  const pipeRuleFired = out.some((f) => f.ruleName === 'review-curl-pipe-shell');
+  const evalVerdict =
+    writtenThenRun(command) === 'download' || (!pipeRuleFired && downloadRunByShell(command))
+      ? 'block'
+      : detectDangerousShellExec(command);
   if (evalVerdict) {
     out.push(
       makeFinding({
@@ -899,8 +1445,10 @@ export function extractCanonicalFindings(
   }
 
   // ── Pipe-to-shell (sensitive-source pipe to network sink) ────────────────
-  const pipe = analyzePipeChain(command);
-  if (pipe.isPipeline && pipe.risk === 'critical') {
+  const pipe = [command, ...pipelineTexts(command)]
+    .map(analyzePipeChain)
+    .find((p) => p.isPipeline && p.risk === 'critical');
+  if (pipe) {
     out.push(
       makeFinding({
         type: 'pipe-to-shell',
@@ -1114,6 +1662,7 @@ export function toScanFinding(c: CanonicalFinding): ScanFinding | null {
   const typeMap: Record<CanonicalFindingType, ScanFinding['type'] | null> = {
     'smart-rule': null,
     'ast-fs-op': null,
+    'file-access': null,
     dlp: 'dlp',
     // Ships under the dlp rollup with patternName 'Decoy credential' and a
     // canary:<kind> ruleName until the SaaS wire type gains its own value.
@@ -1166,6 +1715,7 @@ function makeFinding(args: {
   input?: Record<string, unknown>;
   patternName?: string;
   redactedSample?: string;
+  checkId?: string;
 }): CanonicalFinding {
   const f: CanonicalFinding = {
     type: args.type,
@@ -1188,6 +1738,7 @@ function makeFinding(args: {
   if (args.input) f.input = args.input;
   if (args.patternName) f.patternName = args.patternName;
   if (args.redactedSample) f.redactedSample = args.redactedSample;
+  if (args.checkId) f.checkId = args.checkId;
   return f;
 }
 
@@ -1196,16 +1747,23 @@ function makeFinding(args: {
  * which only operates on text. Caps recursion + total size so a pathological
  * deeply-nested arg can't burn unbounded CPU.
  */
-function* stringValues(obj: unknown, depth = 0): Generator<string> {
+/** Every string leaf with the key it sits under, so a labelled detector can
+ *  read the key as the label of a lone value, as the realtime gate does
+ *  (node9Firewall#385). */
+function* stringLeavesWithKeys(
+  obj: unknown,
+  depth = 0,
+  key?: string
+): Generator<[string, string | undefined]> {
   if (depth > 6) return;
   if (typeof obj === 'string') {
-    if (obj.length > 0) yield obj;
+    if (obj.length > 0) yield [obj, key];
     return;
   }
   if (!obj || typeof obj !== 'object') return;
   if (Array.isArray(obj)) {
-    for (const v of obj) yield* stringValues(v, depth + 1);
+    for (const v of obj) yield* stringLeavesWithKeys(v, depth + 1, key);
     return;
   }
-  for (const v of Object.values(obj)) yield* stringValues(v, depth + 1);
+  for (const [k, v] of Object.entries(obj)) yield* stringLeavesWithKeys(v, depth + 1, k);
 }

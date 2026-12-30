@@ -9,12 +9,16 @@
 //     ↓ direct function calls
 //   node9 internals (config, shields, …)
 import readline from 'readline';
+import { writeConfigFile } from '../config/write';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { spawnSync } from 'child_process';
 import { classifyDecision, decisionTag } from '../audit/decision';
 import { getConfig, checkPause } from '../core';
+import { projectFileStatus } from '../notices/project-file-notice';
+import { appForShield } from '../apps/catalog';
+import { recordUserDecision } from '../apps/state';
 import { isKeyedForPolicy, KEYED_POLICY_WRITE_REASON } from '../config/keyed-guard';
 import { isDaemonRunning } from '../auth/daemon';
 import {
@@ -32,7 +36,10 @@ import {
   normalizeEgressHost,
   isValidEgressHost,
 } from '../auth/egress-config';
-import { DEFAULT_EGRESS_ALLOWLIST } from '@node9/policy-engine';
+import { DEFAULT_EGRESS_ALLOWLIST, levelOf } from '@node9/policy-engine';
+import { describeInternalState, readInternalState } from '../cli/commands/egress';
+import { getAgentWiring } from '../agent-wiring';
+import { NOTHING_TO_CHECK_LABEL, uncheckedLabel, wiringView } from '../agent-verdict';
 
 // ── JSON-RPC helpers ──────────────────────────────────────────────────────────
 
@@ -215,7 +222,8 @@ export const TOOLS = [
   {
     name: 'node9_scan',
     description:
-      'Scan all AI agent history (Claude + Gemini) and report what node9 would have blocked or ' +
+      'Scan the history of all supported coding agents (Claude Code, Gemini, Codex, Copilot, ' +
+      'Antigravity) and report what node9 would have blocked or ' +
       'flagged. Shows blocked operations, reviewed commands, credential leaks, and agent spend. ' +
       'Use this to audit past activity and find security gaps before they become incidents.',
     inputSchema: {
@@ -240,8 +248,8 @@ export const TOOLS = [
       properties: {
         period: {
           type: 'string',
-          enum: ['today', '7d', '30d', 'month'],
-          description: 'Time period for the report (default: 7d).',
+          enum: ['today', '7d', '30d', '90d', 'month'],
+          description: 'Time period for the report (default: 30d).',
         },
         no_tests: {
           type: 'boolean',
@@ -414,7 +422,7 @@ function handleStatus(): string {
 
   const lines: string[] = [];
 
-  lines.push(`Mode: ${settings.mode}`);
+  lines.push(`Mode: ${levelOf(settings.mode)}`);
   if (wsGoverned) {
     lines.push(
       'Policy source: workspace config (app.node9.ai) — local config files are ignored for policy'
@@ -435,11 +443,42 @@ function handleStatus(): string {
   lines.push(`Smart rules: ${config.policy.smartRules.length} loaded`);
   lines.push(`DLP: ${config.policy.dlp?.enabled !== false ? 'enabled' : 'disabled'}`);
 
+  // The wiring this tool's description promises, from the same source
+  // `node9 status` reads (fw#421 item 5).
+  lines.push('Agent hooks:');
+  // `isProtected`, as posture reads it: any hook event wired, or node9 on the
+  // agent's MCP servers (Windsurf has no hook file at all).
+  for (const a of getAgentWiring()) {
+    const hooked = a.hooks.some((h) => h.wired);
+    const view = wiringView(a);
+    const state =
+      view.state === 'not-installed'
+        ? 'not installed'
+        : view.state === 'nothing-to-check'
+          ? NOTHING_TO_CHECK_LABEL
+          : view.unchecked > 0
+            ? uncheckedLabel(view.unchecked)
+            : hooked
+              ? 'wired'
+              : view.state === 'wired'
+                ? 'protected through MCP'
+                : 'not wired';
+    lines.push(`  ${a.label}: ${state}`);
+  }
+
   const projectConfig = path.join(process.cwd(), 'node9.config.json');
   const globalConfig = path.join(os.homedir(), '.node9', 'config.json');
   const presentLabel = wsGoverned ? 'present — ignored (workspace config governs)' : 'present';
+  // node9Firewall#445 item 2: a project file can only add protection.
+  const projectNote = wsGoverned ? [] : projectFileStatus(getConfig().projectFile);
   lines.push(
-    `Project config (node9.config.json): ${fs.existsSync(projectConfig) ? presentLabel : 'not found'}`
+    `Project config (node9.config.json): ${
+      fs.existsSync(projectConfig)
+        ? projectNote.length > 0
+          ? `present (${projectNote.join('; ')})`
+          : presentLabel
+        : 'not found'
+    }`
   );
   lines.push(
     `Global config (~/.node9/config.json): ${fs.existsSync(globalConfig) ? presentLabel : 'not found'}`
@@ -517,6 +556,9 @@ function handleShieldEnable(args: Record<string, unknown>): string {
     return `Shield "${name}" is already active.`;
   }
   writeActiveShields([...active, name]);
+  // An app's shield is a decision about the app (fw#390): detection keeps it.
+  const enabledApp = appForShield(name);
+  if (enabledApp) recordUserDecision(enabledApp.slug, 'on');
   const shield = getShield(name)!;
   return `Shield "${name}" enabled — ${shield.smartRules.length} smart rule${shield.smartRules.length === 1 ? '' : 's'} now active.`;
 }
@@ -537,6 +579,8 @@ function handleShieldDisable(args: Record<string, unknown>): string {
     return `Shield "${name}" is not active.`;
   }
   writeActiveShields(active.filter((s) => s !== name));
+  const disabledApp = appForShield(name);
+  if (disabledApp) recordUserDecision(disabledApp.slug, 'off');
   return `Shield "${name}" disabled.`;
 }
 
@@ -547,6 +591,25 @@ function handleShieldDisable(args: Record<string, unknown>): string {
 // the CLI and reflects any project-level override; MUTATIONS go through the
 // shared egress-config module, which writes the global ~/.node9/config.json —
 // the same file (and merge layer) the `node9 egress` CLI writes.
+
+/**
+ * The internal-address line of `node9_egress_status`: three states, one
+ * description each, the words `node9 egress status` uses (fw#421 item 4).
+ * The floor (`blocked`) applies whether egress is on or not; the allowlist
+ * does not, so with egress off a `listed` config reaches them freely.
+ */
+export function internalAddressLine(e: {
+  enabled: boolean;
+  ssrfStrict?: boolean;
+  allowPrivate?: boolean;
+}): string {
+  const configured = readInternalState(e);
+  const state = !e.enabled && configured === 'listed' ? 'allowed' : configured;
+  return (
+    `Internal addresses: ${state} — loopback and the private ranges are ` +
+    `${describeInternalState(state)}.`
+  );
+}
 
 function handleEgressStatus(): string {
   const cfgEgress = getConfig();
@@ -581,8 +644,7 @@ function handleEgressStatus(): string {
       'destination inside a program and does not reach this gate. CGNAT (100.64/10) is ' +
       'NOT in the always-blocked set — it is reachable until the strict tier is on, and ' +
       'an exemption can release it.',
-    `Internal addresses: ${e.ssrfStrict ? 'on' : 'off'} — loopback and the private ranges ` +
-      `are ${e.ssrfStrict ? 'blocked too' : 'reachable'}.`,
+    internalAddressLine(e),
     `Floor exemptions: ${e.ssrfAllow?.length ? e.ssrfAllow.join(', ') : '(none)'}`,
   ];
   return lines.join('\n');
@@ -620,23 +682,6 @@ const GLOBAL_CONFIG_PATH = path.join(os.homedir(), '.node9', 'config.json');
 const APPROVER_CHANNELS = ['native', 'browser', 'cloud', 'terminal'] as const;
 type ApproverChannel = (typeof APPROVER_CHANNELS)[number];
 
-function readGlobalConfigRaw(): Record<string, unknown> {
-  try {
-    if (fs.existsSync(GLOBAL_CONFIG_PATH)) {
-      return JSON.parse(fs.readFileSync(GLOBAL_CONFIG_PATH, 'utf-8')) as Record<string, unknown>;
-    }
-  } catch {
-    // corrupt or missing — start fresh
-  }
-  return {};
-}
-
-function writeGlobalConfigRaw(data: Record<string, unknown>): void {
-  const dir = path.dirname(GLOBAL_CONFIG_PATH);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(GLOBAL_CONFIG_PATH, JSON.stringify(data, null, 2) + '\n');
-}
-
 function handleApproverList(): string {
   const config = getConfig();
   const approvers = config.settings.approvers;
@@ -667,13 +712,10 @@ function handleApproverSet(args: Record<string, unknown>): string {
     throw new Error('enabled must be a boolean (true or false).');
   }
 
-  const raw = readGlobalConfigRaw();
-  const settings = (raw.settings ?? {}) as Record<string, unknown>;
-  const approvers = (settings.approvers ?? {}) as Record<string, unknown>;
-  approvers[channel] = enabled;
-  settings.approvers = approvers;
-  raw.settings = settings;
-  writeGlobalConfigRaw(raw);
+  writeConfigFile(GLOBAL_CONFIG_PATH, (file) => {
+    const settings = (file.settings ??= {});
+    settings.approvers = { ...(settings.approvers ?? {}), [channel]: enabled };
+  });
 
   // Warn if all channels are now disabled
   const currentApprovers = getConfig().settings.approvers;
@@ -782,28 +824,21 @@ function handleRuleAdd(args: Record<string, unknown>): string {
     throw new Error(`Invalid regex pattern: ${pattern}`);
   }
 
-  const raw = readGlobalConfigRaw();
-  const policy = (raw.policy ?? {}) as Record<string, unknown>;
-  const smartRules = (policy.smartRules ?? []) as unknown[];
-
-  // Check for duplicate name
-  const existing = smartRules.find(
-    (r) => typeof r === 'object' && r !== null && (r as Record<string, unknown>).name === name
-  );
-  if (existing) throw new Error(`A rule named "${name}" already exists.`);
-
-  smartRules.push({
-    name,
-    tool,
-    conditions: [{ field, op: 'matches', value: pattern }],
-    conditionMode: 'all',
-    verdict,
-    reason,
+  writeConfigFile(GLOBAL_CONFIG_PATH, (file) => {
+    const policy = (file.policy ??= {});
+    const smartRules = (policy.smartRules ??= []);
+    // Check for duplicate name
+    if (smartRules.some((r) => r.name === name))
+      throw new Error(`A rule named "${name}" already exists.`);
+    smartRules.push({
+      name,
+      tool,
+      conditions: [{ field, op: 'matches', value: pattern }],
+      conditionMode: 'all',
+      verdict: verdict as 'allow' | 'review' | 'block',
+      reason,
+    });
   });
-
-  policy.smartRules = smartRules;
-  raw.policy = policy;
-  writeGlobalConfigRaw(raw);
 
   return `Rule "${name}" added to ~/.node9/config.json — verdict: ${verdict} when ${field} matches "${pattern}"`;
 }
@@ -835,8 +870,11 @@ function handleReportMcp(args: Record<string, unknown>): string {
 }
 
 function handleSessionMcp(args: Record<string, unknown>): string {
-  const cliArgs = ['sessions'];
-  if (typeof args.detail === 'string' && args.detail) cliArgs.push('--detail', args.detail);
+  // `node9 sessions` folded into report (fw#421 P3).
+  const cliArgs =
+    typeof args.detail === 'string' && args.detail
+      ? ['report', '--session', args.detail]
+      : ['report', '--sessions'];
   return runCliCommand(cliArgs);
 }
 

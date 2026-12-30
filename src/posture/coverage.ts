@@ -7,8 +7,11 @@
 
 import os from 'os';
 import { getConfig } from '../config';
+import { isRecordOnly, levelOf } from '@node9/policy-engine';
 import { getAgentWiring } from '../agent-wiring';
+import { autostartState } from '../daemon/service';
 import type { CheckContext, Finding } from './types';
+import { cap, remedy, type PolicySource } from './remedy';
 
 export function checkCoverage(ctx: CheckContext): Finding[] {
   const home = ctx.home || os.homedir();
@@ -32,19 +35,47 @@ export function checkCoverage(ctx: CheckContext): Finding[] {
   }
 
   // Wired — but enforcing, or only observing?
-  const mode = getConfig(ctx.cwd).settings.mode;
-  if (mode === 'observe' || mode === 'audit') {
+  const config = getConfig(ctx.cwd);
+  const mode = config.settings.mode;
+  const source: PolicySource = config.policySource === 'workspace' ? 'workspace' : 'local';
+  if (isRecordOnly(mode)) {
+    // One name for the level in every report (fw#421): the config may still
+    // say `observe`, the user reads `audit`, as `status` prints it.
+    const level = levelOf(mode);
     findings.push({
       category: 'Coverage',
       severity: 'high',
-      title: `node9 is in ${mode} mode — watching, not blocking`,
+      title: `node9 is in ${level} mode — watching, not blocking`,
       what: 'node9 is watching but not actually blocking anything.',
-      why: `It's in ${mode} mode, which logs risky actions but lets them through.`,
+      why: `It's in ${level} mode, which logs risky actions but lets them through.`,
       who: 'The guardrails above are observed, not enforced.',
       detail: [],
       owner: 'node9',
-      fix: 'Set mode to `standard` (or `strict`) to enforce in-path.',
+      fix: `${cap(remedy.mode(source))} to enforce in-path.`,
     });
+  }
+
+  // Self-protection (OWASP ASI10): a guard that does not come back after a
+  // reboot leaves the next sessions ungoverned until someone notices.
+  if (config.settings.autoStartDaemon !== false) {
+    const state = autostartState();
+    if (state === 'disabled' || state === 'absent') {
+      findings.push({
+        category: 'Coverage',
+        severity: 'medium',
+        title: "node9's daemon will not start after a reboot",
+        what: 'The daemon that answers approvals and syncs the policy is not registered to start with the machine.',
+        why:
+          state === 'absent'
+            ? 'No autostart entry is installed for it.'
+            : 'Its autostart entry is installed but disabled.',
+        who: 'After the next reboot, approvals time out and the policy stops syncing until the daemon is started by hand.',
+        detail: [],
+        owner: 'node9',
+        // `node9 doctor` only reports this state; `daemon install` changes it.
+        fix: 'Run `node9 daemon install` to install and enable the autostart entry.',
+      });
+    }
   }
 
   return findings;

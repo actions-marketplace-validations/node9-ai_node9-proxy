@@ -13,6 +13,8 @@ import { evaluatePolicy } from '../policy';
 import { getConfig } from '../config';
 import { getAgentWiring } from '../agent-wiring';
 import type { CheckContext, Coverage, Finding } from './types';
+import { isRecordOnly, levelOf } from '@node9/policy-engine';
+import { cap, remedy, type PolicySource } from './remedy';
 
 interface EnforceEnv {
   /** node9 is actually enforcing (not observe/audit) AND wired into an agent. */
@@ -64,9 +66,10 @@ function viaFromRule(ruleName?: string): string | undefined {
 export async function annotateCoverage(findings: Finding[], ctx: CheckContext): Promise<void> {
   const config = getConfig(ctx.cwd);
   const mode = config.settings.mode;
+  const source: PolicySource = config.policySource === 'workspace' ? 'workspace' : 'local';
   const wired = getAgentWiring(ctx.home).some((r) => r.isProtected);
   const env: EnforceEnv = {
-    enforcing: wired && mode !== 'observe' && mode !== 'audit',
+    enforcing: wired && !isRecordOnly(mode),
     egressBlocking: config.policy.egress.enabled && config.policy.egress.mode === 'block',
     egressReviewing: config.policy.egress.enabled && config.policy.egress.mode === 'review',
   };
@@ -82,6 +85,16 @@ export async function annotateCoverage(findings: Finding[], ctx: CheckContext): 
 
     if (probe.kind === 'egress') {
       f.coverage = egressCoverage(env);
+      continue;
+    }
+
+    if (probe.kind === 'gateWired') {
+      // The agent's own gate is off; node9's hook still judges the calls its
+      // checks know, so the finding is partial while node9 enforces, never
+      // covered: the agent's prompt also guarded calls no check names.
+      f.coverage = env.enforcing
+        ? { state: 'partial', level: 'review', via: 'node9 hook' }
+        : { state: 'open' };
       continue;
     }
 
@@ -107,17 +120,51 @@ export async function annotateCoverage(findings: Finding[], ctx: CheckContext): 
         // to the SaaS and ship.ts's contract is that fix never carries
         // paths (detail[], which lists the files, deliberately never
         // leaves the machine).
-        if (
-          (config.policy.appliedShields ?? []).includes('project-jail') &&
-          f.fix?.includes('shield enable project-jail')
-        ) {
-          f.fix =
-            'project-jail is already enabled but does not cover the file(s) listed here. ' +
-            'Fix it now: run `node9 jail add <file>` for each file above.';
+        if ((config.policy.appliedShields ?? []).includes('project-jail') && probe.jailFix) {
+          // A row whose real fix is not the jail says that first (probe.lead).
+          const lead = probe.lead ? `${probe.lead} ` : '';
+          const known = verdicts.filter((v) => v !== null).length;
+          if (known === 0) {
+            f.fix =
+              lead +
+              'project-jail is already enabled but does not cover the file(s) listed here. ' +
+              (lead ? '' : 'Fix it now: ') +
+              `${lead ? cap(remedy.jailAdd(source, 'each file above')) : remedy.jailAdd(source, 'each file above')}.`;
+          } else {
+            // Some of the files ARE recognised. Saying the jail covers none of
+            // them was false (founder's machine, 2026-11-21: 5 of 6). Mark the
+            // recognised ones in detail (local only) and count them in fix
+            // (no path: fix ships to the SaaS).
+            if (f.detail && f.detail.length === probe.paths.length) {
+              f.detail = f.detail.map((d, i) =>
+                verdicts[i] !== null ? `${d} (node9 recognises reads)` : d
+              );
+            }
+            f.fix =
+              lead +
+              `node9 already recognises reads of ${known} of these ${verdicts.length} files ` +
+              `(marked above). ${cap(remedy.jailAdd(source, 'each unmarked file'))}.` +
+              (isRecordOnly(mode)
+                ? ` node9 is in ${levelOf(mode)} mode, which logs these reads and lets them ` +
+                  `through: ${remedy.mode(source)} to stop them.`
+                : '');
+          }
         }
       } else {
         const worst: Verdict = verdicts.some((v) => v === 'review') ? 'review' : 'block';
         f.coverage = coverageFromVerdict(worst, env, 'node9 DLP');
+        // Every listed file is already recognised by the gate. Advising to
+        // enable project-jail then contradicts the jail row beside it (fw#408);
+        // when nothing is stopped, the mode is what is missing.
+        // Only for a record-only mode: when the gap is an unwired agent, the
+        // mode is not the fix (fw#408 review).
+        if (isRecordOnly(mode) && probe.jailFix) {
+          f.fix =
+            (probe.lead ? `${probe.lead} ` : '') +
+            'node9 already recognises reads of these files, but it is in ' +
+            `${levelOf(mode)} mode, which logs them and lets them through. ` +
+            `Fix it now: ${remedy.mode(source)} to stop them.`;
+        }
       }
       continue;
     }
@@ -129,5 +176,20 @@ export async function annotateCoverage(findings: Finding[], ctx: CheckContext): 
       env,
       viaFromRule(verdict.ruleName)
     );
+    if (f.coverage.state === 'open' && verdict.decision !== 'allow' && isRecordOnly(mode))
+      f.fix = auditModeFix(mode, 'node9 already stops this', source);
   }
+}
+
+/** The fix text when a setting is in place and only the mode holds it back:
+ *  one sentence, the same for every check (no path, ships as is). */
+export function auditModeFix(
+  mode: string | undefined,
+  whatIsSet: string,
+  source: PolicySource = 'local'
+): string {
+  return (
+    `${whatIsSet}, but node9 is in ${levelOf(mode)} mode, which records and lets through. ` +
+    `Fix it now: ${remedy.mode(source)} to enforce it.`
+  );
 }

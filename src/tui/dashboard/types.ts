@@ -98,19 +98,15 @@ export interface AuditAggregates {
   byShell: Array<{ cmd: string; count: number; blocked: number }>;
 }
 
-// BlastPathInfo, BlastSnapshot, ShieldStatus, ProtectionSummary, and
-// PROTECTIVE_SHIELD_DISCOUNTS moved to src/protection.ts on 2026-05-12
-// so the CLI scan renderer can compute "+N pts if you enable
-// project-jail" without taking a layering inversion through
-// tui/dashboard/*. Re-exported here so existing monitor imports keep
-// working without call-site churn.
+// BlastPathInfo, BlastSnapshot, ShieldStatus and PostureSnapshot live in
+// src/protection.ts (a pure module any layer may import). Re-exported here
+// so monitor imports keep working without call-site churn.
 export type {
   BlastPathInfo,
   BlastSnapshot,
   ShieldStatus,
-  ProtectionSummary,
+  PostureSnapshot,
 } from '../../protection.js';
-export { PROTECTIVE_SHIELD_DISCOUNTS } from '../../protection.js';
 
 /** Forensic scan-signal counts — derived by walking ~/.claude/projects
  *  JSONL files and running the canonical extractor per line. Reflects
@@ -247,16 +243,19 @@ import type { ScanResult } from '../../cli/commands/scan.js';
  *             scan-derived panels render a loading placeholder while
  *             non-scan panels render normally
  *   ready   — walk finished. results.{claude,gemini,codex} hold full
- *             ScanResult triples; period filtering is in-memory after this
+ *             one ScanResult per agent; period filtering is in-memory after this
  *   error   — walk threw; scan-derived panels render an error state with
  *             [r] retry hint
  */
+/** The agents the dashboard's history walk reads: the same five `node9 scan` reads. */
+export type ScanWalkAgent = 'claude' | 'gemini' | 'codex' | 'copilot' | 'antigravity';
+
 export type ScanCache =
   | { status: 'idle' }
   | { status: 'loading' }
   | {
       status: 'ready';
-      results: { claude: ScanResult; gemini: ScanResult; codex: ScanResult };
+      results: Record<ScanWalkAgent, ScanResult>;
       /** ms epoch when the walk finished — used to invalidate on [r] refresh. */
       readyAt: number;
     }

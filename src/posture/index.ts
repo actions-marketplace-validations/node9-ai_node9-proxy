@@ -2,10 +2,15 @@
 // Orchestrates `node9 posture`: run all checks → score → assemble result.
 // Phase 0 checks: secrets · egress · gate-bypass self-test.
 
+import { postureCategoryOwasp } from '@node9/policy-engine';
 import os from 'os';
 import { checkSecrets } from './secrets';
 import { checkEgress } from './egress';
 import { checkGate } from './gate';
+import { checkAgentPermissions } from './agent-permissions';
+import { checkOutsideContent } from './outside-content';
+import { checkAgentToAgent } from './agent-to-agent';
+import { checkInstructionFiles } from './instruction-files';
 import { checkSupplyChain } from './supply-chain';
 import { checkPrivilege } from './privilege';
 import { checkContainment } from './containment';
@@ -20,14 +25,20 @@ import {
 } from './governance';
 import { scorePosture } from './score';
 import { deriveHeadline } from './headline';
+import { policySourceOf } from './remedy';
 import { annotateCoverage } from './enforcement';
+import { isUnguarded, machineView } from './first-run';
 import type { CheckContext, Finding, PostureCheck, PostureResult } from './types';
 
 export const POSTURE_CHECKS: PostureCheck[] = [
   { category: 'Secrets', run: checkSecrets },
   { category: 'Egress', run: checkEgress },
   { category: 'Approval gate', run: checkGate },
+  { category: 'Agent permissions', run: checkAgentPermissions },
+  { category: 'Outside content', run: checkOutsideContent },
+  { category: 'Agent-to-agent', run: checkAgentToAgent },
   { category: 'Supply chain', run: checkSupplyChain },
+  { category: 'Instruction files', run: checkInstructionFiles },
   { category: 'Privilege', run: checkPrivilege },
   { category: 'Isolation', run: checkContainment },
   { category: 'Inbound', run: checkInbound },
@@ -44,6 +55,8 @@ export interface RunPostureOptions {
   home?: string;
   cwd?: string;
   agent?: string;
+  /** See CheckContext.env. */
+  env?: NodeJS.ProcessEnv;
 }
 
 /**
@@ -94,6 +107,7 @@ export async function runPosture(opts: RunPostureOptions = {}): Promise<PostureR
     home: opts.home ?? os.homedir(),
     cwd: opts.cwd ?? process.cwd(),
     agent: opts.agent,
+    env: opts.env,
   };
 
   const {
@@ -113,19 +127,38 @@ export async function runPosture(opts: RunPostureOptions = {}): Promise<PostureR
 
   // Drop findings that are open ONLY because node9 isn't enforcing (Coverage
   // already reports that gap) — no double-surfacing.
-  const findings = dropEnforcementRedundant(rawFindings);
+  const guarded = dropEnforcementRedundant(rawFindings);
+  // node9 was never set up here: only the rows that are true without it are
+  // scored and shown (first-run.ts). Everyone else gets the full report.
+  // The key is read from the process too: the daemon passes an empty `env`
+  // for the checks and ships what this returns.
+  const view = isUnguarded(guarded, ctx.home, { ...process.env, ...ctx.env })
+    ? machineView(
+        guarded,
+        passedCategories,
+        POSTURE_CHECKS.map((c) => c.category),
+        ctx.home
+      )
+    : null;
+  const findings = view?.findings ?? guarded;
+  // Every finding names its OWASP risk, from the one table the catalog uses
+  // (node9Firewall#320): `node9 owasp` and the dashboard group rows by it.
+  for (const f of findings) f.owasp ??= postureCategoryOwasp(f.category);
 
   const { score, tier } = scorePosture(findings, POSTURE_CHECKS.length);
+  const policySource = policySourceOf(ctx.cwd);
 
   return {
     agent: opts.agent ? `${opts.agent} on this host` : 'agent on this host',
     findings,
-    passedCategories,
+    passedCategories: view?.passedCategories ?? passedCategories,
     erroredCategories,
-    headline: deriveHeadline(findings),
+    headline: deriveHeadline(findings, policySource),
     score,
     tier,
     checksRun: POSTURE_CHECKS.length,
+    policySource,
+    ...(view && { unguarded: view.unguarded }),
   };
 }
 

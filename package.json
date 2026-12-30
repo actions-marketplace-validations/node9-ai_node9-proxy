@@ -1,7 +1,7 @@
 {
   "name": "@node9/proxy",
-  "version": "2.23.2",
-  "description": "IAM for your AI agents. Set what Claude Code, Codex, Gemini, Cursor and any MCP server are allowed to do, review risky actions before they run, and keep every action on the record.",
+  "version": "2.104.0",
+  "description": "Access control for AI agents. Set what Claude Code, Codex, Gemini, Cursor and any MCP server are allowed to do, review risky actions before they run, and keep every action on the record.",
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
@@ -16,7 +16,7 @@
     "node9": "./dist/cli.js"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.12.0"
   },
   "workspaces": [
     "packages/*"
@@ -34,6 +34,7 @@
     "agent-security",
     "agentic-ai",
     "ai-agent",
+    "access-control",
     "iam",
     "agent-permissions",
     "mcp",
@@ -62,7 +63,8 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "scripts": {
     "build": "npm --workspace @node9/policy-engine run build && tsup",
@@ -91,15 +93,17 @@
   "dependencies": {
     "@inquirer/prompts": "^8.3.0",
     "chalk": "^6.0.0",
-    "commander": "^14.0.3",
-    "execa": "^9.6.1",
-    "ink": "^7.0.2",
+    "commander": "^15.1.0",
+    "execa": "^10.1.1",
+    "ink": "^8.0.0",
     "mvdan-sh": "^0.10.1",
     "picomatch": "^4.0.3",
     "react": "^19.2.6",
+    "ret": "~0.5.0",
     "safe-regex2": "^5.1.0",
+    "semver": "^7.8.5",
     "smol-toml": "^1.6.1",
-    "string-width": "^4.2.3",
+    "string-width": "^9.0.0",
     "yaml": "^2.9.0",
     "zod": "^4.5.4"
   },
@@ -107,7 +111,7 @@
     "mvdan-sh"
   ],
   "devDependencies": {
-    "@anthropic-ai/sdk": "^0.127.0",
+    "@anthropic-ai/sdk": "^1.3.0",
     "@octokit/rest": "^22.0.1",
     "@semantic-release/commit-analyzer": "^13.0.1",
     "@semantic-release/git": "^10.0.1",
@@ -117,12 +121,13 @@
     "@types/node": "^26.4.1",
     "@types/picomatch": "^4.0.2",
     "@types/react": "^19.2.14",
+    "@types/semver": "^7.8.0",
     "@vitest/coverage-v8": "^5.0.0",
     "cross-env": "^10.1.0",
     "ink-testing-library": "^4.0.0",
     "prettier": "^3.4.2",
     "semantic-release": "^25.0.3",
-    "tsup": "^8.5.1",
+    "tsup": "^9.0.0",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.20.0",

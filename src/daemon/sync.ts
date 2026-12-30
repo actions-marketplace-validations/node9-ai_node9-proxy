@@ -5,19 +5,31 @@
 // cloudSyncIntervalHours, else the 5h default — see resolveSyncIntervalMs).
 // The proxy reads rules-cache.json via getConfig() to enforce cloud-defined rules
 // even when offline.
+import { parseAddonPolicy, type AddonPolicy } from '../addons/policy';
+import { sanitizeSpendBudget, type SpendBudgetStatus } from '../auth/spend-budget';
+import { readAppsFile } from '../apps/state.js';
+import { collectAddons, collectAddonsAndMcpIndex } from '../addons/collect.js';
+import { writeMcpIndex } from '../addons/index-file';
 import fs from 'fs';
+import { isVerdict, configurableValues, trustedEntryOf, type Verdict } from '@node9/policy-engine';
 import https from 'https';
 import os from 'os';
 import path from 'path';
-import { getConfig, getCredentials } from '../config/index.js';
+import { getConfig, getCredentials, readOwnLocalRules } from '../config/index.js';
 import { runBlast } from '../cli/commands/blast.js';
 import { runPosture } from '../posture/index.js';
 import { shipPosture } from '../posture/ship.js';
-import { buildPolicySnapshot } from '../policy-snapshot/build.js';
+import { buildPolicySnapshot, snapshotApps } from '../policy-snapshot/build.js';
 import { readMcpToolsConfig } from './mcp-tools.js';
+import { readTrustedRecipients } from '../auth/trusted-recipients.js';
 import { atomicWriteSync } from './state.js';
+import { CURRENT_BUILD } from './build-id';
 import { resolveMcpStatus } from '../mcp-status.js';
-import { shipPolicySnapshot } from '../policy-snapshot/ship.js';
+import {
+  shipPolicySnapshot,
+  shipPolicySnapshotWithAnswer,
+  type LocalRulesAnswer,
+} from '../policy-snapshot/ship.js';
 import { readActiveShields, readShieldOverrides } from '../shields.js';
 import {
   summarizeBlast,
@@ -30,6 +42,10 @@ import { tickScanWatcher, commitTotalsUpload, tickForensicBroadcast } from './sc
 import { broadcastForensic } from './state.js';
 import { appendToLog, HOOK_DEBUG_LOG } from '../audit/index.js';
 import { getMachineId } from '../machine-id.js';
+import { createSyncTrigger } from './sync-trigger';
+import { createPushSoon } from './push-soon';
+import { policyChangeLines, recordPolicyChange } from './policy-change';
+import { recordSoleMemberChange } from '../local-policy-notice';
 
 // One row per session delta sent on /scan/report. The BE stores
 // these in ScanSessionSignals using INSERT-ON-CONFLICT INCREMENT, so
@@ -148,6 +164,10 @@ export interface RulesCache {
   fetchedAt: string; // ISO-8601
   rules: unknown[];
   etag?: string;
+  /** The node9 version that wrote this cache. What a version keeps of a sync
+   *  body is that version's (extractManagedConfig knows only its own fields),
+   *  so its ETag vouches for nothing a later version reads. */
+  writtenBy?: string;
   panicMode?: boolean;
   shadowMode?: boolean;
   syncIntervalHours?: number;
@@ -156,6 +176,18 @@ export interface RulesCache {
   shields?: string[];
   /** Cloud-managed settings (Managed Config M2, baseline+lock). */
   managedConfig?: ManagedConfigCache;
+  /** The workspace config in the catalog's language (phase 3a): what the
+   *  server derived from the same columns as `managedConfig`. Absent from an
+   *  older server. */
+  config?: WorkspaceConfigCache;
+  /** fw#550 phase 0: the server says this machine's owner is the workspace's
+   *  only member, so the local policy stays in force (config/index.ts). */
+  soleMember?: true;
+}
+
+export interface WorkspaceConfigCache {
+  /** Catalog id -> value, validated against the catalog on the way in. */
+  checks: Record<string, Verdict>;
 }
 
 /** Cloud-managed settings persisted in the cache (M2: mode + egress + dlp). */
@@ -174,13 +206,49 @@ export interface ManagedConfigCache {
   commandChecks?: Record<string, string>;
   approvers?: { native?: boolean; browser?: boolean; cloud?: boolean; terminal?: boolean };
   reviewChannel?: string;
+  /** What a hook does when node9 itself fails on a call (hook-error.ts reads
+   *  this file raw). Only `block` is ever stored: `allow` is the default. */
+  onHookError?: 'block';
   approvalTimeoutMs?: number;
   injectionScan?: { enabled: boolean; minConfidence: string; allow: string[] };
   loopDetection?: { enabled: boolean; threshold: number; windowSeconds: number };
+  costBudget?: { sessionUSD?: number; dayUSD?: number };
+  /** The owner's monthly budget status (node9Firewall#427). */
+  spendBudget?: SpendBudgetStatus;
   skillPinning?: { enabled: boolean; mode: string; roots: string[] };
+  untrustedContent?: {
+    enabled?: boolean;
+    spotlight?: boolean;
+    afterExposure?: 'ask-once' | 'ask-every-time' | 'log-only';
+    memoryWrites?: 'carried' | 'always';
+    orgDomains?: string[];
+    roles?: Record<string, Record<string, 'source' | 'action' | 'read'>>;
+    /** fw#318 2b: the workspace's trusted recipients, exact values. */
+    trustedRecipients?: string[];
+  };
+  packageCheck?: {
+    enabled?: boolean;
+    onMalicious?: 'block' | 'review';
+    newPackage?: 'review' | 'off';
+    installScript?: 'review' | 'off';
+    lookalike?: 'review' | 'off';
+    establishedAge?: 'review' | 'off';
+    maxAgeHours?: number;
+    onlineFallback?: boolean;
+    allow?: string[];
+    internal?: string[];
+  };
   jailPaths?: { path: string; verdict: string }[];
   trustedHosts?: string[];
   appPermissions?: Record<string, Record<string, string>>;
+  /** node9Firewall#390: { serverKey: appSlug }, a server an admin linked. */
+  appLinks?: Record<string, string>;
+  /** node9Firewall#376 item 6 phase 3: the approved list of add-ons. */
+  addons?: AddonPolicy;
+  /** node9-proxy#522 phase 4b: the workspace has machines add node9 to new
+   *  agents by themselves. Only ever `true`: the workspace never turns a
+   *  machine's own switch off. */
+  agentAutoWire?: true;
   locked: string[];
 }
 
@@ -190,7 +258,9 @@ export interface ManagedConfigCache {
  */
 type FetchResult = { kind: 'fresh'; body: CloudPolicyBody; etag?: string } | { kind: 'unchanged' };
 
-interface CloudPolicyBody {
+export interface CloudPolicyBody {
+  /** fw#550 phase 0. Only a literal `true` is kept. */
+  soleMember?: unknown;
   policies?: unknown[];
   rules?: unknown[]; // legacy field name from older /api/v1/policy responses
   panicMode?: boolean;
@@ -213,15 +283,45 @@ interface CloudPolicyBody {
     commandChecks?: Record<string, unknown>;
     approvers?: { native?: unknown; browser?: unknown; cloud?: unknown; terminal?: unknown };
     reviewChannel?: unknown;
+    onHookError?: unknown;
     approvalTimeoutMs?: unknown;
     injectionScan?: { enabled?: unknown; minConfidence?: unknown; allow?: unknown };
     loopDetection?: { enabled?: unknown; threshold?: unknown; windowSeconds?: unknown };
+    costBudget?: { sessionUSD?: unknown; dayUSD?: unknown };
+    spendBudget?: unknown;
     skillPinning?: { enabled?: unknown; mode?: unknown; roots?: unknown };
+    untrustedContent?: {
+      enabled?: unknown;
+      spotlight?: unknown;
+      afterExposure?: unknown;
+      memoryWrites?: unknown;
+      orgDomains?: unknown;
+      roles?: unknown;
+      trustedRecipients?: unknown;
+    };
+    packageCheck?: {
+      enabled?: unknown;
+      onMalicious?: unknown;
+      registrySignals?: unknown;
+      newPackage?: unknown;
+      installScript?: unknown;
+      lookalike?: unknown;
+      establishedAge?: unknown;
+      maxAgeHours?: unknown;
+      onlineFallback?: unknown;
+      allow?: unknown;
+      internal?: unknown;
+    };
     jailPaths?: { path?: unknown; verdict?: unknown }[];
     trustedHosts?: unknown;
     appPermissions?: unknown;
+    appLinks?: unknown;
+    addons?: unknown;
+    agentAutoWire?: unknown;
     locked?: unknown;
   }; // M2 settings
+  /** Phase 3a: `{ version: "2", checks, tuning, packs, approvals }`. */
+  config?: unknown;
 }
 
 /**
@@ -261,10 +361,32 @@ export function readCredentials(): { apiKey: string; apiUrl: string } | null {
  * with 304 when nothing has changed. Silent fallback on any error —
  * a missing or corrupt cache simply means "no cached etag, send 200".
  */
-function readCachedEtag(): string | undefined {
+export function readCachedEtag(): string | undefined {
   try {
     const raw = JSON.parse(fs.readFileSync(rulesCacheFile(), 'utf-8')) as Record<string, unknown>;
     return typeof raw.etag === 'string' ? raw.etag : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The ETag to send as `If-None-Match`: the cached one, unless another node9
+ * version wrote the cache. A version stores only the fields of the body it
+ * knows, under the ETag of the whole body. After an upgrade a 304 would keep
+ * that thinner cache for good: a setting the old version dropped (the
+ * workspace's agentAutoWire, node9-proxy#522) would never arrive until some
+ * other policy change moved the ETag. So the first sync of a new version is a
+ * full one.
+ */
+export function etagForNextSync(
+  version: string | undefined = safeNode9Version()
+): string | undefined {
+  try {
+    const raw = JSON.parse(fs.readFileSync(rulesCacheFile(), 'utf-8')) as Record<string, unknown>;
+    if (typeof raw.etag !== 'string') return undefined;
+    const writtenBy = typeof raw.writtenBy === 'string' ? raw.writtenBy : undefined;
+    return writtenBy === version ? raw.etag : undefined;
   } catch {
     return undefined;
   }
@@ -432,39 +554,18 @@ export function isPolicyStale(nowMs: number = Date.now(), health?: SyncHealth): 
 }
 
 /**
- * This machine's CLI version, for the X-Node9-Version header.
+ * The version of the code this process RUNS, for the heartbeat, the
+ * X-Node9-Version header and the cache's `writtenBy`.
  *
- * Deliberately reads package.json here rather than importing node9Version()
- * from setup.ts: setup.ts already imports from daemon/, so pulling it in from
- * this direction would close an import cycle. Never throws -- an unresolved
- * version returns undefined and the header is simply dropped, because a
- * telemetry field must not be able to stop a policy pull.
+ * Captured at start (CURRENT_BUILD), never read again: a daemon outlives the
+ * upgrade that replaced it. Homebrew deletes the old folder, and a read at
+ * that point found nothing (the machine showed as 0.0.0); npm upgrades in
+ * place, and a read there found the NEW version while the old code was still
+ * running. Never throws. An unresolved version is undefined and the header is
+ * dropped, because a telemetry field must not be able to stop a policy pull.
  */
 export function safeNode9Version(): string | undefined {
-  // Walk up looking for OUR package.json, instead of guessing a fixed depth.
-  // The depth genuinely differs: from source this file sits in src/daemon/,
-  // but tsup bundles everything into dist/, so a hardcoded '..' or '../..'
-  // is correct in one layout and silently wrong in the other. Getting it
-  // wrong ships an empty header to every user while unit tests that inject
-  // the version stay green.
-  let dir = __dirname;
-  for (let up = 0; up < 5; up++) {
-    try {
-      const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf-8')) as {
-        name?: string;
-        version?: string;
-      };
-      if (pkg.name === '@node9/proxy' || pkg.name === 'node9-ai') {
-        return pkg.version;
-      }
-    } catch {
-      // Not here, or unreadable. Keep walking.
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return undefined;
+  return CURRENT_BUILD.version === '0.0.0' ? undefined : CURRENT_BUILD.version;
 }
 
 /**
@@ -592,6 +693,26 @@ function coerceInt(v: unknown, min: number, max: number, dflt: number): number {
  * filtering keeps junk out of the cache the proxy applies.
  */
 
+/**
+ * The workspace config in the catalog's language. Only `checks` is read in
+ * phase 3a; every entry is validated against the catalog, and an id a
+ * workspace cannot set yet (no detector reads it) is dropped, so the cache
+ * never claims a value that is not in force.
+ */
+export function extractWorkspaceConfig(body: CloudPolicyBody): WorkspaceConfigCache | undefined {
+  const c = body.config;
+  if (!c || typeof c !== 'object' || Array.isArray(c)) return undefined;
+  const raw = (c as { checks?: unknown }).checks;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const checks: Record<string, Verdict> = {};
+  for (const [id, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!isVerdict(value)) continue;
+    if (!configurableValues(id).includes(value)) continue;
+    checks[id] = value;
+  }
+  return Object.keys(checks).length ? { checks } : undefined;
+}
+
 export function extractManagedConfig(body: CloudPolicyBody): ManagedConfigCache | undefined {
   const mc = body.managedConfig;
   if (!mc || typeof mc !== 'object') return undefined;
@@ -677,6 +798,9 @@ export function extractManagedConfig(body: CloudPolicyBody): ManagedConfigCache 
   if (mc.reviewChannel === 'ask' || mc.reviewChannel === 'approver') {
     out.reviewChannel = mc.reviewChannel;
   }
+  // node9Firewall#383: the workspace can only tighten the fail policy, so only
+  // `block` crosses this seam; `allow` and junk are the same as silence.
+  if (mc.onHookError === 'block') out.onHookError = 'block';
   // Positive only — a stored 0 would auto-deny every daemon-held card instantly
   // (daemon timer: 0 ?? DEFAULT === 0). Unset falls back to the default timeout.
   if (typeof mc.approvalTimeoutMs === 'number' && mc.approvalTimeoutMs > 0) {
@@ -702,6 +826,21 @@ export function extractManagedConfig(body: CloudPolicyBody): ManagedConfigCache 
       windowSeconds: coerceInt(l.windowSeconds, 1, 3600, 120),
     };
   }
+  // behavior.cost-budget (node9Firewall#427): the ceilings, non-negative USD.
+  if (mc.costBudget && typeof mc.costBudget === 'object') {
+    const c = mc.costBudget;
+    const usd = (v: unknown): number | undefined =>
+      typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.min(v, 1_000_000) : undefined;
+    const budget: NonNullable<ManagedConfigCache['costBudget']> = {};
+    const s = usd(c.sessionUSD);
+    const d = usd(c.dayUSD);
+    if (s !== undefined) budget.sessionUSD = s;
+    if (d !== undefined) budget.dayUSD = d;
+    if (Object.keys(budget).length > 0) out.costBudget = budget;
+  }
+  // Usage & budgets (node9Firewall#427): the owner's status, server-computed.
+  const spend = sanitizeSpendBudget(mc.spendBudget);
+  if (spend) out.spendBudget = spend;
   if (mc.skillPinning && typeof mc.skillPinning === 'object') {
     const sk = mc.skillPinning;
     out.skillPinning = {
@@ -711,6 +850,73 @@ export function extractManagedConfig(body: CloudPolicyBody): ManagedConfigCache 
         ? sk.roots.filter((x): x is string => typeof x === 'string')
         : [],
     };
+  }
+  // fw#318: untrustedContent — per field, only what the row states.
+  if (mc.untrustedContent && typeof mc.untrustedContent === 'object') {
+    const u = mc.untrustedContent;
+    const out3: NonNullable<ManagedConfigCache['untrustedContent']> = {};
+    if (typeof u.enabled === 'boolean') out3.enabled = u.enabled;
+    if (typeof u.spotlight === 'boolean') out3.spotlight = u.spotlight;
+    if (
+      u.afterExposure === 'ask-once' ||
+      u.afterExposure === 'ask-every-time' ||
+      u.afterExposure === 'log-only'
+    )
+      out3.afterExposure = u.afterExposure;
+    if (u.memoryWrites === 'carried' || u.memoryWrites === 'always')
+      out3.memoryWrites = u.memoryWrites;
+    if (Array.isArray(u.orgDomains))
+      out3.orgDomains = u.orgDomains.filter((x): x is string => typeof x === 'string');
+    // Cache even an empty list: present-but-empty is a REPLACE that clears
+    // the managed trust (the trustedHosts rule).
+    if (Array.isArray(u.trustedRecipients))
+      out3.trustedRecipients = u.trustedRecipients.filter(
+        (x): x is string => typeof x === 'string'
+      );
+    if (u.roles && typeof u.roles === 'object' && !Array.isArray(u.roles)) {
+      const roles: NonNullable<typeof out3.roles> = {};
+      for (const [server, tools] of Object.entries(u.roles as Record<string, unknown>)) {
+        if (!tools || typeof tools !== 'object' || Array.isArray(tools)) continue;
+        const m: Record<string, 'source' | 'action' | 'read'> = {};
+        for (const [tool, role] of Object.entries(tools as Record<string, unknown>))
+          if (role === 'source' || role === 'action' || role === 'read') m[tool] = role;
+        if (Object.keys(m).length) roles[server] = m;
+      }
+      out3.roles = roles;
+    }
+    if (Object.keys(out3).length) out.untrustedContent = out3;
+  }
+  // Detection: packageCheck — per field, only what the row states (the
+  // config merge replaces per field, so an absent key keeps the local value).
+  // The 2.27.0 boolean `registrySignals: false` is carried as both new keys.
+  if (mc.packageCheck && typeof mc.packageCheck === 'object') {
+    const pc = mc.packageCheck;
+    const out2: NonNullable<ManagedConfigCache['packageCheck']> = {};
+    if (typeof pc.enabled === 'boolean') out2.enabled = pc.enabled;
+    if (pc.onMalicious === 'block' || pc.onMalicious === 'review')
+      out2.onMalicious = pc.onMalicious;
+    const legacyOff = pc.registrySignals === false;
+    if (pc.newPackage === 'review' || pc.newPackage === 'off') out2.newPackage = pc.newPackage;
+    else if (legacyOff) out2.newPackage = 'off';
+    if (pc.installScript === 'review' || pc.installScript === 'off')
+      out2.installScript = pc.installScript;
+    else if (legacyOff) out2.installScript = 'off';
+    if (pc.lookalike === 'review' || pc.lookalike === 'off') out2.lookalike = pc.lookalike;
+    else if (legacyOff) out2.lookalike = 'off';
+    if (pc.establishedAge === 'review' || pc.establishedAge === 'off')
+      out2.establishedAge = pc.establishedAge;
+    if (
+      typeof pc.maxAgeHours === 'number' &&
+      Number.isFinite(pc.maxAgeHours) &&
+      pc.maxAgeHours >= 0
+    )
+      out2.maxAgeHours = pc.maxAgeHours;
+    if (typeof pc.onlineFallback === 'boolean') out2.onlineFallback = pc.onlineFallback;
+    if (Array.isArray(pc.allow))
+      out2.allow = pc.allow.filter((x): x is string => typeof x === 'string' && x.length > 0);
+    if (Array.isArray(pc.internal))
+      out2.internal = pc.internal.filter((x): x is string => typeof x === 'string' && x.length > 0);
+    if (Object.keys(out2).length > 0) out.packageCheck = out2;
   }
   if (Array.isArray(mc.jailPaths)) {
     const jail = mc.jailPaths
@@ -749,6 +955,22 @@ export function extractManagedConfig(body: CloudPolicyBody): ManagedConfigCache 
     }
     if (Object.keys(ap).length) out.appPermissions = ap;
   }
+  if (mc.appLinks && typeof mc.appLinks === 'object' && !Array.isArray(mc.appLinks)) {
+    const links: Record<string, string> = {};
+    for (const [key, slug] of Object.entries(mc.appLinks as Record<string, unknown>)) {
+      if (typeof slug === 'string' && /^[a-z0-9-]{1,40}$/.test(slug)) links[key] = slug;
+    }
+    // A present-but-empty map is a valid REPLACE that clears old links.
+    out.appLinks = links;
+  }
+  // The approved list of add-ons. Absent from the body means the workspace
+  // has none (or its plan lost it): the cache then holds none either.
+  const addons = parseAddonPolicy(mc.addons);
+  if (addons) out.addons = addons;
+  // node9-proxy#522 phase 4b. Absent from the body means off (or a plan
+  // without it): the cache then holds nothing, and the machine's own switch
+  // decides again at this sync.
+  if (mc.agentAutoWire === true) out.agentAutoWire = true;
   // Nothing actually managed → omit entirely.
   return out.mode !== undefined ||
     out.egress !== undefined ||
@@ -756,13 +978,21 @@ export function extractManagedConfig(body: CloudPolicyBody): ManagedConfigCache 
     out.commandChecks !== undefined ||
     out.approvers !== undefined ||
     out.reviewChannel !== undefined ||
+    out.onHookError !== undefined ||
     out.approvalTimeoutMs !== undefined ||
     out.injectionScan !== undefined ||
     out.loopDetection !== undefined ||
+    out.costBudget !== undefined ||
+    out.spendBudget !== undefined ||
     out.skillPinning !== undefined ||
+    out.untrustedContent !== undefined ||
+    out.packageCheck !== undefined ||
     out.jailPaths !== undefined ||
     out.trustedHosts !== undefined ||
-    out.appPermissions !== undefined
+    out.appPermissions !== undefined ||
+    out.appLinks !== undefined ||
+    out.addons !== undefined ||
+    out.agentAutoWire !== undefined
     ? out
     : undefined;
 }
@@ -804,10 +1034,23 @@ function sweepStaleTmp(target: string): void {
   }
 }
 
-function writeCache(cache: RulesCache): void {
+function writeCache(cache: RulesCache): string[] {
   const data = JSON.stringify(cache, null, 2) + '\n';
   sweepStaleTmp(rulesCacheFile());
+  // What this sync changes, read before the old cache is replaced
+  // (policy-change.ts). Never fails the write.
+  let changes: string[] = [];
+  let previous: Record<string, unknown> | null = null;
+  try {
+    previous = readPolicyCacheRaw();
+    changes = policyChangeLines(previous, cache as unknown as Record<string, unknown>);
+  } catch {
+    /* an unreadable old cache has nothing to compare with */
+  }
   atomicWriteSync(rulesCacheFile(), data, 'utf-8');
+  recordPolicyChange(changes);
+  // fw#550 phase 0: the local policy just stopped (or started) applying.
+  recordSoleMemberChange(previous, cache.soleMember === true, cache.workspaceId);
   // Keep a last-known-good copy alongside the primary. If the primary is later
   // corrupted by anything OTHER than our (atomic) writer — a disk fault, a crash
   // during an external edit — getConfig falls back to this instead of silently
@@ -819,33 +1062,63 @@ function writeCache(cache: RulesCache): void {
   } catch {
     /* best-effort */
   }
+  return changes;
+}
+
+/** The policy cache as it is on disk, or null. For the change lines and the
+ *  state line of `node9 policy sync`; the engine reads it through getConfig. */
+export function readPolicyCacheRaw(): Record<string, unknown> | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(rulesCacheFile(), 'utf-8')) as unknown;
+    return raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Exported for the atomic-write regression test. */
 export const __writeCacheForTest = writeCache;
+
+/**
+ * The cache record for a sync response body. One mapping for the daemon's
+ * two sync paths and for `node9 forecast-cases --policy`, so a simulation the
+ * server runs over a workspace's policy reads it exactly as a device would.
+ */
+export function cacheFromSyncBody(body: CloudPolicyBody, etag?: string): RulesCache {
+  return {
+    fetchedAt: new Date().toISOString(),
+    rules: extractRules(body),
+    etag,
+    writtenBy: safeNode9Version(),
+    panicMode: body.panicMode,
+    shadowMode: body.shadowMode,
+    syncIntervalHours: body.syncIntervalHours,
+    workspaceId: body.workspaceId,
+    shields: extractShields(body),
+    managedConfig: extractManagedConfig(body),
+    config: extractWorkspaceConfig(body),
+    ...(body.soleMember === true ? { soleMember: true as const } : {}),
+  };
+}
+
+/** Write `~/.node9/rules-cache.json` under this HOME from a sync response body. */
+export function writePolicyCache(body: CloudPolicyBody, etag?: string): void {
+  writeCache(cacheFromSyncBody(body, etag));
+}
 
 async function syncOnce(): Promise<void> {
   const creds = readCredentials();
   if (!creds) return; // No API key configured — silent no-op
 
   try {
-    const result = await fetchCloudPolicy(creds.apiKey, creds.apiUrl, readCachedEtag());
+    const result = await fetchCloudPolicy(creds.apiKey, creds.apiUrl, etagForNextSync());
     if (result.kind === 'unchanged') {
       // 304 — keep existing cache as-is. Server confirmed nothing changed.
       recordSyncHealth({ ok: true });
     } else {
-      const cache: RulesCache = {
-        fetchedAt: new Date().toISOString(),
-        rules: extractRules(result.body),
-        etag: result.etag,
-        panicMode: result.body.panicMode,
-        shadowMode: result.body.shadowMode,
-        syncIntervalHours: result.body.syncIntervalHours,
-        workspaceId: result.body.workspaceId,
-        shields: extractShields(result.body),
-        managedConfig: extractManagedConfig(result.body),
-      };
-      writeCache(cache);
+      writeCache(cacheFromSyncBody(result.body, result.etag));
       recordSyncHealth({ ok: true, changed: true });
     }
   } catch (err) {
@@ -891,9 +1164,7 @@ async function syncOnce(): Promise<void> {
 
   // Config mirror: ship the effective local policy so the dashboard can show
   // what this machine enforces. Opt-out via NODE9_POLICY_MIRROR_DISABLE=1.
-  if (process.env.NODE9_POLICY_MIRROR_DISABLE !== '1') {
-    void pushPolicySnapshot(creds);
-  }
+  void pushPolicySnapshotIfKeyed();
 }
 
 /**
@@ -967,7 +1238,10 @@ async function pushBlastSnapshot(creds: { apiKey: string; apiUrl: string }): Pro
 async function pushPostureSnapshot(creds: { apiKey: string; apiUrl: string }): Promise<void> {
   try {
     const home = os.homedir();
-    const result = await runPosture({ home, cwd: home });
+    // env: {} — the daemon's environment is not the shell the agent runs
+    // from, so the shipped score carries no env-var secrets finding; the CLI
+    // run on the user's shell does (fw#421 P3).
+    const result = await runPosture({ home, cwd: home, env: {} });
     await shipPosture(result, creds);
   } catch {
     // Silent — never break sync over a posture push.
@@ -977,6 +1251,26 @@ async function pushPostureSnapshot(creds: { apiKey: string; apiUrl: string }): P
 // Config mirror (Phase 1b): ship this machine's EFFECTIVE local policy so the
 // dashboard's Machines view shows what it enforces. Fire-and-forget like the
 // other pushes; opt-out via NODE9_POLICY_MIRROR_DISABLE=1.
+/** fw#318 2b: the local trusted-recipients file in the snapshot's shape.
+ *  Exported for its test. */
+export function personalTrustedRecipients(): Array<{
+  value: string;
+  addedBy: 'user' | 'approval';
+  addedAt?: string;
+}> {
+  try {
+    // fw#318 review F4: the full value stays in the local file; the
+    // dashboard gets the masked entry with the hash it matches by.
+    return readTrustedRecipients().map((e) => ({
+      value: trustedEntryOf(e.value),
+      addedBy: e.addedBy === 'approval' ? 'approval' : 'user',
+      ...(Number.isFinite(e.addedAt) ? { addedAt: new Date(e.addedAt).toISOString() } : {}),
+    }));
+  } catch {
+    return [];
+  }
+}
+
 async function pushPolicySnapshot(creds: { apiKey: string; apiUrl: string }): Promise<void> {
   try {
     const cfg = getConfig();
@@ -999,16 +1293,56 @@ async function pushPolicySnapshot(creds: { apiKey: string; apiUrl: string }): Pr
       readSyncHealth(),
       // Machine identity — heals legacy machineId-less keys on the SaaS side
       // (login-v2 duplicate-key fix). getMachineId mints on first need.
-      { machineId: getMachineId(), platform: process.platform }
+      { machineId: getMachineId(), platform: process.platform },
+      // fw#318 2b: the developer's personal trusted recipients.
+      personalTrustedRecipients()
     );
+    // fw#390: what node9 found on this machine, names only.
+    body.apps = snapshotApps(readAppsFile());
+    // fw#376 item 6: skills, plugins and MCP servers, names and hashes only.
+    body.addons = await collectAddonsAndIndex();
+    // fw#550 step B: the person's own rules, for an admin to import.
+    body.localRules = readOwnLocalRules();
     await shipPolicySnapshot(body, creds);
   } catch {
     // Silent — never break sync over a policy-mirror push.
   }
 }
 
+/** The policy snapshot the sync sends, when this machine has a key and the
+ *  mirror is on (opt-out: NODE9_POLICY_MIRROR_DISABLE=1). Resolves whether a
+ *  push was attempted. Exported for its test. */
+export async function pushPolicySnapshotIfKeyed(): Promise<boolean> {
+  if (process.env.NODE9_POLICY_MIRROR_DISABLE === '1') return false;
+  const creds = readCredentials();
+  if (!creds) return false;
+  await pushPolicySnapshot(creds);
+  return true;
+}
+
+/** The same push, a short time after the MCP servers seen in calls changed,
+ *  not at the next policy sync (push-soon.ts). The sync schedule is as it was. */
+export const pushPolicySnapshotSoon = createPushSoon(pushPolicySnapshotIfKeyed);
+
+/** The add-ons report for the snapshot, and the MCP index the agent hook
+ *  reads to judge a server outside the gateway (addons/index-file.ts). */
+async function collectAddonsAndIndex(): Promise<ReturnType<typeof collectAddons>> {
+  // The host check asks DNS about the domains skills name (cached for a
+  // day); the package check's switch turns node9's own lookups off.
+  const { report, mcpIndex } = await collectAddonsAndMcpIndex(undefined, undefined, {
+    lookupsAllowed: getConfig().policy.packageCheck?.enabled !== false,
+  });
+  // The index list, not the report's: the report also names the servers of
+  // Claude Code's projects, which the hook must read from the call's own
+  // folder (a project's server in the index would be judged for every folder).
+  writeMcpIndex(mcpIndex);
+  return report;
+}
+
 /** `node9 policy push` — mirror this machine's policy to the dashboard now. */
-export async function runPolicyPush(): Promise<{ ok: true } | { ok: false; reason: string }> {
+export async function runPolicyPush(): Promise<
+  { ok: true; localRules?: LocalRulesAnswer } | { ok: false; reason: string }
+> {
   const creds = readCredentials();
   if (!creds) {
     return {
@@ -1033,10 +1367,19 @@ export async function runPolicyPush(): Promise<{ ok: true } | { ok: false; reaso
       // (daemon here, user shell in runPolicyPush); see the P2 design's two-env note.
       resolveMcpStatus(),
       readSyncHealth(),
-      { machineId: getMachineId(), platform: process.platform }
+      { machineId: getMachineId(), platform: process.platform },
+      // fw#318 2b: the developer's personal trusted recipients.
+      personalTrustedRecipients()
     );
-    const sent = await shipPolicySnapshot(body, creds);
-    return sent ? { ok: true } : { ok: false, reason: 'Push failed (network or server error)' };
+    // fw#390: what node9 found on this machine, names only.
+    body.apps = snapshotApps(readAppsFile());
+    // fw#376 item 6: skills, plugins and MCP servers, names and hashes only.
+    body.addons = await collectAddonsAndIndex();
+    // fw#550 step B: the person's own rules, for an admin to import.
+    body.localRules = readOwnLocalRules();
+    const sent = await shipPolicySnapshotWithAnswer(body, creds);
+    if (!sent.ok) return { ok: false, reason: 'Push failed (network or server error)' };
+    return sent.localRules ? { ok: true, localRules: sent.localRules } : { ok: true };
   } catch (e) {
     return { ok: false, reason: e instanceof Error ? e.message : String(e) };
   }
@@ -1152,70 +1495,42 @@ export async function pushScanSnapshot(creds: { apiKey: string; apiUrl: string }
 }
 
 /**
- * Run a single cloud policy sync and return a result summary.
- * Exported for use by `node9 sync` CLI command.
+ * Run a single cloud policy sync and return a result summary. Fetches the
+ * rules and writes the cache, nothing else. Exported for `node9 policy sync`
+ * and onboarding.
  */
 export async function runCloudSync(): Promise<
-  | { ok: true; rules: number; fetchedAt: string; unchanged?: boolean }
+  | { ok: true; rules: number; fetchedAt: string; unchanged?: boolean; changes?: string[] }
   | { ok: false; reason: string }
 > {
   const creds = readCredentials();
   if (!creds) {
     return { ok: false, reason: 'No API key configured. Add credentials with: node9 login' };
   }
-  // Whether the policy fetch succeeded or failed, kick off the blast
-  // push fire-and-forget so the manual `node9 policy sync` command also
-  // refreshes the SaaS-side disk exposure aggregate. Same opt-out env
-  // var as the daemon path. Scan piggybacks the same way.
-  const maybePushBlast = () => {
-    if (process.env.NODE9_BLAST_DISABLE !== '1') {
-      void pushBlastSnapshot(creds);
-    }
-    if (process.env.NODE9_SCAN_DISABLE !== '1') {
-      void pushScanSnapshot(creds);
-    }
-    if (process.env.NODE9_POSTURE_DISABLE !== '1') {
-      void pushPostureSnapshot(creds);
-    }
-    if (process.env.NODE9_POLICY_MIRROR_DISABLE !== '1') {
-      void pushPolicySnapshot(creds);
-    }
-  };
-
+  // Rules only. The blast, scan, posture and policy-mirror pushes belong to
+  // the daemon loop (syncOnce): a manual sync that also walked the agent
+  // history could stall for minutes after a detector upgrade.
   try {
-    const result = await fetchCloudPolicy(creds.apiKey, creds.apiUrl, readCachedEtag());
+    const result = await fetchCloudPolicy(creds.apiKey, creds.apiUrl, etagForNextSync());
     if (result.kind === 'unchanged') {
       // 304 — keep existing cache. Report success against the cached
       // counts so the CLI still tells the user how many rules are active.
       const status = getCloudSyncStatus();
       recordSyncHealth({ ok: true });
-      maybePushBlast();
       return status.cached
         ? { ok: true, rules: status.rules, fetchedAt: status.fetchedAt, unchanged: true }
         : { ok: true, rules: 0, fetchedAt: new Date().toISOString(), unchanged: true };
     }
-    const cache: RulesCache = {
-      fetchedAt: new Date().toISOString(),
-      rules: extractRules(result.body),
-      etag: result.etag,
-      panicMode: result.body.panicMode,
-      shadowMode: result.body.shadowMode,
-      syncIntervalHours: result.body.syncIntervalHours,
-      workspaceId: result.body.workspaceId,
-      shields: extractShields(result.body),
-      managedConfig: extractManagedConfig(result.body),
-    };
-    writeCache(cache);
+    const cache = cacheFromSyncBody(result.body, result.etag);
+    const changes = writeCache(cache);
     recordSyncHealth({ ok: true, changed: true });
-    maybePushBlast();
-    return { ok: true, rules: cache.rules.length, fetchedAt: cache.fetchedAt };
+    return { ok: true, rules: cache.rules.length, fetchedAt: cache.fetchedAt, changes };
   } catch (err) {
     // Record the failure so a manual sync that can't reach the server counts
     // toward consecutiveFailures too (the CLI surfaces the reason to the user,
     // so no extra hook-debug log here). Never fail open — cache is untouched.
     const msg = err instanceof Error ? err.message : String(err);
     recordSyncHealth({ ok: false, error: msg });
-    maybePushBlast();
     return { ok: false, reason: msg };
   }
 }
@@ -1271,6 +1586,8 @@ export function getCloudRules(): unknown[] | null {
  * Start the background cloud-policy sync loop.
  * Called once by startDaemon(). Timer is unref'd so it doesn't prevent process exit.
  */
+export const triggerSyncNow = createSyncTrigger(syncOnce);
+
 export function startCloudSync(): void {
   // Self-rescheduling: re-resolve the interval after every sync so a changed
   // cloud cadence (pushed on the last sync) takes effect on the next cycle, not
@@ -1279,7 +1596,7 @@ export function startCloudSync(): void {
     const t = setTimeout(() => {
       // syncOnce handles its own errors; reschedule regardless so the loop
       // never dies on a transient failure.
-      void syncOnce()
+      void triggerSyncNow(false)
         .catch(() => {})
         .finally(() => scheduleNext(effectiveSyncIntervalMs()));
     }, ms);

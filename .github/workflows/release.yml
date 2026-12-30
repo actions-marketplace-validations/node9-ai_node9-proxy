@@ -8,7 +8,37 @@ permissions:
   contents: read
 
 jobs:
+  # The full check (format, lint, types, every test, e2e, build) runs here, in
+  # a job that holds no secret and can write nothing. It used to run inside
+  # `npm publish` (the `prepublishOnly` script), in the same step as the
+  # release token and the right to publish: every dev dependency and every
+  # test ran next to them.
+  validate:
+    name: Validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build workspace engine
+        # The typecheck inside `validate` needs the engine's .d.ts files.
+        run: npm --workspace @node9/policy-engine run build
+
+      - name: Validate
+        # The same script `prepublishOnly` runs.
+        run: npm run validate
+
   release:
+    needs: validate
     # The write set lives on the job that needs it, not on the workflow.
     permissions:
       contents: write # create tags + commits
@@ -24,7 +54,7 @@ jobs:
           fetch-depth: 0 # full history so semantic-release can walk commits
           persist-credentials: false
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -52,6 +82,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.AUTO_PR_TOKEN }}
           NPM_CONFIG_PROVENANCE: 'true'
+          # `npm publish` must not run lifecycle scripts in this step:
+          # `prepublishOnly` is the whole test run, and it already passed in
+          # the `validate` job, which holds no token. The package is built by
+          # the Build step above; no script is needed to pack it.
+          NPM_CONFIG_IGNORE_SCRIPTS: 'true'
         run: npx semantic-release
 
       - name: Detect whether this run cut a release
@@ -113,12 +148,24 @@ jobs:
           # Discard npm stdout (it's multi-line in workspaces and would break
           # captures); the disk write is the source of truth.
           (cd packages/policy-engine && npm version "$PROXY_VERSION" --no-git-tag-version --allow-same-version >/dev/null)
+          # The lock records the workspace's version too; leaving it behind made
+          # every `npm install` in a checkout rewrite it (fw#411). Only that one
+          # field changes: `npm version` above rewrites the whole lock with the
+          # runner's npm (it dropped the `libc` fields in 2.41.1), so the lock is
+          # restored first and then edited.
+          git checkout -- package-lock.json
+          node -e '
+            const fs = require("fs");
+            const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+            lock.packages["packages/policy-engine"].version = process.argv[1];
+            fs.writeFileSync("package-lock.json", JSON.stringify(lock, null, 2) + "\n");
+          ' "$PROXY_VERSION"
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote set-url origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
 
-          git add packages/policy-engine/package.json
+          git add packages/policy-engine/package.json package-lock.json
           git commit -m "chore(engine): sync to $PROXY_VERSION [skip ci]"
           git tag "policy-engine-v$PROXY_VERSION"
           # --atomic so commit + tag land together or not at all
@@ -159,7 +206,7 @@ jobs:
             exit 0
           fi
           echo "Publishing @node9/policy-engine@$ENGINE_VERSION"
-          # Use npx npm@latest for OIDC trusted-publisher auth (npm 10 bundled
+          # Use a newer npm through npx for OIDC trusted-publisher auth (npm 10 bundled
           # by Node 22 only supports OIDC for provenance signing, not for
           # publish authentication — see commit history around 1.26.x for the
           # E404 case that drove this).
@@ -168,14 +215,19 @@ jobs:
           # `packages/policy-engine` as GitHub-shorthand (user/repo) and tries
           # to `git ls-remote` against github.com/packages/policy-engine.git.
           # Run 26271334044 hit exactly that bug.
+          #
+          # An exact npm version, not `latest`: this step holds the publish
+          # right, and `latest` would run an npm release published minutes
+          # earlier. Raise it by hand (11.5.1 is the minimum for OIDC publish).
           cd $GITHUB_WORKSPACE
-          npx --yes npm@latest publish ./packages/policy-engine --provenance --access public
+          npx --yes npm@12.2.3 publish ./packages/policy-engine --provenance --access public --ignore-scripts
 
       - name: Sync and publish wrapper (node9-ai)
         env:
           GITHUB_TOKEN: ${{ secrets.AUTO_PR_TOKEN }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
+          set -euo pipefail
           VERSION=$(node -p "require('./package.json').version")
           # Skip wrapper publish when this version is already on npm.
           # Happens when the triggering release was docs-only / refactor and
@@ -185,6 +237,11 @@ jobs:
             echo "node9-ai@$VERSION already on npm — no proxy version bump this cycle, skipping wrapper publish"
             exit 0
           fi
+          # The wrapper pins @node9/proxy exactly, and npm serves a new version
+          # minutes after it accepts it: wait, or installing node9-ai fails for
+          # everyone until then. On a timeout nothing is published here, and a
+          # re-run of this job picks up from this step.
+          bash scripts/wait-for-npm.sh @node9/proxy "$VERSION"
           git clone https://x-access-token:${GITHUB_TOKEN}@github.com/node9-ai/node9-wrapper.git /tmp/node9-wrapper
           # Copy README — stay in $GITHUB_WORKSPACE so setup-node npm auth applies
           cp README.md /tmp/node9-wrapper/README.md
@@ -216,7 +273,7 @@ jobs:
           git diff --cached --quiet || git commit -m "chore: sync README and bump version to ${VERSION}"
           git diff origin/main..HEAD --quiet || git push
           # Publish from GITHUB_WORKSPACE so NPM_CONFIG_USERCONFIG auth applies.
-          # Use npx npm@latest to invoke npm 11.5+, which is required for OIDC
+          # Use a pinned npm through npx (11.5+), which is required for OIDC
           # trusted-publisher auth on `npm publish` (Node 22 bundles npm 10.9.x
           # which only supports OIDC for provenance signing, not auth). A
           # full `npm install -g npm@latest` would self-clobber its running
@@ -224,7 +281,7 @@ jobs:
           # for one shot only. NODE_AUTH_TOKEN remains in env as a fallback —
           # ignored once npm 11.5+ detects the trusted publisher.
           cd $GITHUB_WORKSPACE
-          npx --yes npm@latest publish /tmp/node9-wrapper --provenance --access public --ignore-scripts
+          npx --yes npm@12.2.3 publish /tmp/node9-wrapper --provenance --access public --ignore-scripts
 
       - name: Notify homebrew tap
         run: |
@@ -237,8 +294,10 @@ jobs:
 
       # Signing runs last on purpose. Everything above has already published,
       # so a failure here is loud without blocking a release that shipped.
+      # They also run when an npm step above failed: a re-run of the job detects
+      # no release, so a signature skipped now would never be made.
       - name: Sign the release artifacts
-        if: steps.released.outputs.released == 'true'
+        if: ${{ !cancelled() && steps.released.outputs.released == 'true' }}
         id: attest
         # Produces a Sigstore bundle binding each dist file to this workflow,
         # this commit and this runner. Keyless: the signing identity is the
@@ -250,7 +309,7 @@ jobs:
             dist/*.mjs
 
       - name: Attach the signature to the GitHub release
-        if: steps.released.outputs.released == 'true'
+        if: ${{ !cancelled() && steps.attest.outcome == 'success' }}
         env:
           GITHUB_TOKEN: ${{ secrets.AUTO_PR_TOKEN }}
           TAG: ${{ steps.released.outputs.tag }}

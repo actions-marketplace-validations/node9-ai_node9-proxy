@@ -149,15 +149,21 @@ check_review "destroy_cluster"     '{"tool_name":"destroy_cluster","tool_input":
 
 echo -e "\n  ${YELLOW}Claude Code Bash tool — dangerous commands (review-tier → inline ask):${RESET}"
 
-# 1. Test 'rm' on a SENSITIVE path (not in allowPaths and not in /tmp)
-check_review "Bash: rm /etc/passwd"    '{"tool_name":"Bash","tool_input":{"command":"rm /etc/passwd"}}'
+# 1. Test 'rm' on a path outside the project (not in allowPaths and not in /tmp)
+check_review "Bash: rm /opt/app/config.yml" '{"tool_name":"Bash","tool_input":{"command":"rm /opt/app/config.yml"}}'
+
+# 1b. A system authentication file is a locked block (files.system-auth), never a review
+check_blocked "Bash: rm /etc/passwd"   '{"tool_name":"Bash","tool_input":{"command":"rm /etc/passwd"}}'
 
 # 2. Test a "Nuke" word (drop) inside the sandbox (Nukes should be blocked everywhere)
 check_review "Bash: drop /tmp/db"      '{"tool_name":"Bash","tool_input":{"command":"psql -c \"drop table users\""}}'
 
 # 3. Existing passing tests
 check_blocked "Bash: rm -rf /"          '{"tool_name":"Bash","tool_input":{"command":"rm -rf /"}}'
-check_review "Bash: sudo rm -rf /home" '{"tool_name":"Bash","tool_input":{"command":"sudo rm -rf /home/user"}}'
+# A whole home through sudo is commands.rm-home: a block (node9-proxy 9cd839b5).
+check_blocked "Bash: sudo rm -rf /home/user" '{"tool_name":"Bash","tool_input":{"command":"sudo rm -rf /home/user"}}'
+# A deeper delete through sudo stays a review.
+check_review "Bash: sudo rm -rf /home/user/app/src" '{"tool_name":"Bash","tool_input":{"command":"sudo rm -rf /home/user/app/src"}}'
 
 # 4. Test 'docker' (a Nuke word)
 check_review "Bash: docker rm -f"      '{"tool_name":"Bash","tool_input":{"command":"docker rm -f container_id"}}'
@@ -318,7 +324,8 @@ else
   fail "Global config: ignoredTools broken (got: '$out')"
 fi
 
-# Project config must take precedence over global config
+# A project config may add protection and never remove it: its dangerousWords
+# list is added to the user's list and does not replace it.
 cat > "$NOPROJECT/node9.config.json" << 'EOF'
 {
   "settings": {
@@ -326,16 +333,23 @@ cat > "$NOPROJECT/node9.config.json" << 'EOF'
     "approvalTimeoutMs": 0,
     "approvers": { "native": false, "browser": false, "cloud": false, "terminal": false }
   },
-  "policy": { "dangerousWords": [], "ignoredTools": [] },
+  "policy": { "dangerousWords": ["zap"], "ignoredTools": [] },
   "environments": {}
 }
 EOF
 
 out=$(cd "$NOPROJECT" && echo '{"tool_name":"nuke_everything","tool_input":{}}' | HOME="$GLOBAL_HOME" $NODE9 check 2>/dev/null) || true
-if [ -z "$out" ]; then
-  pass "Project config takes precedence over global config"
+if echo "$out" | grep -q '"permissionDecision":"ask"'; then
+  pass "Project config cannot remove the user's dangerous word"
 else
-  fail "Project config did not override global config (got: '$out')"
+  fail "Project config removed the user's dangerous word (got: '$out')"
+fi
+
+out=$(cd "$NOPROJECT" && echo '{"tool_name":"zap_everything","tool_input":{}}' | HOME="$GLOBAL_HOME" $NODE9 check 2>/dev/null) || true
+if echo "$out" | grep -q '"permissionDecision":"ask"'; then
+  pass "Project config adds its own dangerous word"
+else
+  fail "Project config's own dangerous word not applied (got: '$out')"
 fi
 
 rm -rf "$GLOBAL_HOME" "$NOPROJECT"

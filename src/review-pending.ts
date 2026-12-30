@@ -37,6 +37,17 @@ export interface PendingReview {
   sessionId?: string;
   ts: number;
   label?: string;
+  /** fw#318: the '<tool>|<destination or path:p>' keys an exposure review held,
+   *  approved for the session when the agent's inline prompt is accepted. */
+  exposureKeys?: string[];
+  /** fw#318 2b: the eid of the read this held send followed. */
+  exposureFromEid?: string;
+  /** fw#376: the add-on whose `review` this prompt asked about; approved for
+   *  the rest of the session when the prompt is accepted. */
+  addonRule?: string;
+  /** node9Firewall#593: the copy and project pairs this prompt asked about;
+   *  a yes covers them for the rest of the session. */
+  outsideProjectKeys?: string[];
 }
 
 interface Store {

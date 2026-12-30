@@ -63,6 +63,8 @@ const TIMEOUT_SOURCES = new Set(['timeout']);
  *   - 'inline-review-approved' — the SAME record when it resolved an inline
  *     ask (v2 also writes a separate eid-bearing decision row alongside it)
  *   - 'response-dlp'           — an output-scan finding, not a call
+ *   - 'ran-after-flag'         — a flagged call's outcome, shipped to the
+ *     cloud, which merges it into the gate row
  * ONE set shared by all readers (/code-review fix: four hand-copied filters
  * each knew about two of the three values).
  */
@@ -70,6 +72,9 @@ export const NON_DECISION_SOURCES = new Set([
   'post-hook',
   'inline-review-approved',
   'response-dlp',
+  // A flagged call ran (blocked-calls.ts): the outcome of a call already
+  // counted by its gate row.
+  'ran-after-flag',
 ]);
 
 const has = (s: string, needle: string) => s.includes(needle);
@@ -80,6 +85,9 @@ export interface AuditRowLike {
   checkedBy?: unknown;
   /** The gate writes `checkedBy`; the PostToolUse hook writes `source`. */
   source?: unknown;
+  /** Who decided an approval (src/auth/decision-record.ts), on rows written
+   *  since the approval-card protocol. */
+  decidedBy?: unknown;
 }
 
 /**
@@ -127,12 +135,40 @@ export function classifyDecision(a: unknown, b?: unknown): DecisionView {
   // Not decisions at all — a detection finding and an inventory event. Bucketing
   // them as refusals (the CLI's old behaviour) invents denials that never were.
   if (d === 'dlp') return { outcome: 'info', label: 'Finding', raw };
+  // node9Firewall#536 (redirect design R5): node9 could not see the text a
+  // command wrote to the agent's memory and told the agent to make the change
+  // with Edit or Write. The call did not run, but nothing was refused: the
+  // same change follows in a call node9 can read. Counted as a block it would
+  // read as an attack stopped, once per note.
+  if (src === 'memory-redirect') return { outcome: 'info', label: 'Redirected', raw };
   if (d === 'mcp-discovered') return { outcome: 'info', label: 'Info', raw };
+
+  // Who decided, from the decision record, before the attribution words: a
+  // daemon row used to read as a person's even when its timer decided.
+  const decidedBy = isRow ? (a as AuditRowLike).decidedBy : undefined;
+  if (typeof decidedBy === 'string') {
+    const allowed = d === 'allow' || d === 'allowed' || d.startsWith('trust:');
+    const denied = d === 'deny' || d === 'auto-deny' || d === 'block';
+    if (allowed || denied) {
+      if (decidedBy === 'person')
+        return allowed
+          ? { outcome: 'allow', label: 'Approved', raw }
+          : { outcome: 'deny', label: 'Denied', raw };
+      if (decidedBy === 'timer' || decidedBy === 'abandoned')
+        return { outcome: 'deny', label: 'Timed out', raw };
+      return allowed
+        ? { outcome: 'allow', label: 'Auto-allowed', raw }
+        : { outcome: 'deny', label: 'Blocked', raw };
+    }
+  }
 
   if (d === 'allow' || d === 'allowed') {
     // The PostToolUse hook records that a tool RAN. It isn't a verdict — the
     // gate already decided, earlier, in its own row.
     if (src === 'post-hook') return { outcome: 'allow', label: 'Ran', raw };
+    // node9 blocked the call and the agent ran it anyway (blocked-calls.ts).
+    if (src === 'ran-after-block') return { outcome: 'allow', label: 'Not enforced', raw };
+    if (src === 'ran-after-flag') return { outcome: 'allow', label: 'Ran', raw };
     if (HUMAN_SOURCES.has(src)) {
       return { outcome: 'allow', label: 'Approved', raw };
     }

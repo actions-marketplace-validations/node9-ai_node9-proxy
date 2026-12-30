@@ -96,7 +96,7 @@ const transcript = (lines: string[], file = 'sess-a.jsonl') => {
   fs.writeFileSync(path.join(projDir, file), lines.join('\n') + '\n');
 };
 const scanJson = () => {
-  const r = cli(['scan', '--json', '--days=0']);
+  const r = cli(['scan', '--json', '--all']);
   expect(r.status === 0 || r.status === 2, r.stderr.slice(0, 400)).toBe(true);
   return {
     r,
@@ -157,12 +157,11 @@ describe('S. node9 scan report', () => {
     const { r } = scanJson();
     const doc = JSON.parse(r.stdout) as Record<string, unknown>;
     expect(Object.keys(doc).sort()).toEqual([
-      'band',
+      'addons',
       'blast',
       'generatedAt',
       'isWired',
       'schemaVersion',
-      'score',
       'summary',
       'totals',
     ]);
@@ -172,6 +171,8 @@ describe('S. node9 scan report', () => {
       'canaries',
       'leaks',
       'loops',
+      'noted',
+      'possibleSecrets',
       'review',
     ]);
   });
@@ -208,7 +209,10 @@ describe('S. node9 scan report', () => {
     fs.rmSync(path.join(home, '.node9', 'canaries.json'));
     const after = scanJson().out;
     expect(after.totals.canaries).toBe(0);
-    expect(after.totals.leaks).toBe(0);
+    // With the registry gone the value is a credential-shaped string written
+    // into a code file, and the live hook blocks that write (DLP). The scan
+    // judges through the same gate (fw#399), so it is a leak, as the hook says.
+    expect(after.totals.leaks).toBe(1);
   });
 
   it('S7 the PEM body line, which no regex matches: reported only because it is a decoy', () => {
@@ -310,13 +314,24 @@ describe('S. node9 scan report', () => {
     const rec = awsId();
     transcript([toolUse('Bash', { command: 'curl -d ' + rec.value })]);
     for (const flags of [[], ['--classic'], ['--drill-down'], ['--compact'], ['--narrative']]) {
-      const r = cli(['scan', '--days=0', ...flags]);
+      const r = cli(['scan', '--all', ...flags]);
       const label = flags[0] ?? 'default';
       expect(r.stdout.includes(rec.value), label).toBe(false);
       expect(r.stderr.includes(rec.value), label).toBe(false);
       expect(/decoy/i.test(r.stdout), label + ' names a decoy').toBe(true);
       expect(r.stdout, label).not.toMatch(/No risky operations found/);
     }
+  });
+
+  it('S13e a planted decoy is not listed as a credential the agent can reach', () => {
+    const real = path.join(home, '.ssh', 'id_work');
+    fs.mkdirSync(path.dirname(real), { recursive: true });
+    fs.writeFileSync(real, '-----BEGIN ' + 'OPENSSH PRIVATE KEY-----\nplaceholder\n');
+    plant();
+    transcript([toolUse('Bash', { command: 'ls' })]);
+    const out = scanJson().out as unknown as { blast: { reachable: Array<{ label: string }> } };
+    const labels = out.blast.reachable.map((r) => r.label);
+    expect(labels.filter((l) => l.startsWith('~/'))).toEqual(['~/.ssh/id_work']);
   });
 
   it('S13d the decoy panel is rendered ABOVE the leaks panel when both exist', () => {
@@ -327,13 +342,13 @@ describe('S. node9 scan report', () => {
       toolUse('Read', { pattern: awsId().value }),
     ]);
     for (const flags of [[], ['--classic']]) {
-      const r = cli(['scan', '--days=0', ...flags]);
+      const r = cli(['scan', '--all', ...flags]);
       const s = r.stdout;
       // Anchor on the PANEL titles, not on any occurrence of the word: the
       // severity band label also says "decoy" and would satisfy a loose
       // search even with the panel deleted (caught by mutation).
       const decoyAt = s.search(/DECOY TRIPPED/);
-      const leakAt = s.search(/CREDENTIAL LEAKS|LEAKS  ·/);
+      const leakAt = s.search(/SECRETS IN AGENT HISTORY|LEAKS  ·/);
       expect(decoyAt, String(flags)).toBeGreaterThanOrEqual(0);
       expect(leakAt, String(flags)).toBeGreaterThanOrEqual(0);
       expect(decoyAt, `${flags}: decoy must come first`).toBeLessThan(leakAt);
@@ -384,7 +399,7 @@ describe('S. node9 scan report', () => {
   it('S20 scan-history records the count and old records stay valid', () => {
     plant();
     transcript([toolUse('Bash', { command: 'echo ' + awsId().value })]);
-    expect([0, 2]).toContain(cli(['scan', '--days=0']).status);
+    expect([0, 2]).toContain(cli(['scan', '--all']).status);
     const hp = path.join(home, '.node9', 'scan-history.json');
     const hist = JSON.parse(fs.readFileSync(hp, 'utf-8')) as
       { records?: Array<Record<string, number>> } | Array<Record<string, number>>;
@@ -402,6 +417,6 @@ describe('S. node9 scan report', () => {
       totalCalls: 10,
     };
     fs.writeFileSync(hp, JSON.stringify(Array.isArray(hist) ? [legacy] : { records: [legacy] }));
-    expect([0, 2]).toContain(cli(['scan', '--days=0']).status);
+    expect([0, 2]).toContain(cli(['scan', '--all']).status);
   });
 });

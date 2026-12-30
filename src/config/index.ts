@@ -1,7 +1,10 @@
+import type { ToolInspection } from '@node9/policy-engine';
 // src/config/index.ts
 // Config types, constants, and runtime config loading.
 // Kept separate from core.ts policy logic so tests can import config types
 // without pulling in the full authorization stack.
+import { addonPolicyEnforces, parseAddonPolicy, type AddonPolicy } from '../addons/policy';
+import { sanitizeSpendBudget, type SpendBudgetStatus } from '../auth/spend-budget';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -19,6 +22,7 @@ import {
   strictestOf,
 } from './managed';
 import { pathRules } from '../shields/build';
+import { readJailPaths, USER_JAIL_SHIELD } from '../shields/jail';
 import { normalizeHost } from '../auth/trusted-hosts';
 
 // SmartCondition + SmartRule are now defined in @node9/policy-engine.
@@ -28,7 +32,31 @@ import { normalizeHost } from '../auth/trusted-hosts';
 
 export type { SmartCondition, SmartRule } from '@node9/policy-engine';
 import type { SmartRule } from '@node9/policy-engine';
-import { classifySsrf } from '@node9/policy-engine';
+import { GENERAL_ACTION_RULES } from '@node9/policy-engine';
+import {
+  BUILTIN_DANGEROUS_WORDS,
+  CHECK_VERDICT_RANK,
+  resolveCheckMap,
+  catalogSettingsFromConfig,
+  isVerdict,
+  configurableValues,
+  isModeValue,
+  isRecordOnly,
+  LEVELS,
+  levelOf,
+  levelChecks,
+  levelPackageSignals,
+  isKnobGoverned,
+  knobStatedChecks,
+  checkToLegacyPolicy,
+  tuningFromLegacyPolicy,
+  type LegacyPolicyKnobs,
+  type CatalogSettings,
+  type Verdict,
+} from '@node9/policy-engine';
+import { isV2File, v2ToLegacy } from './v2';
+import { floorProjectLayer } from './project-floor';
+import { classifySsrf, normalizeTrustedEntry } from '@node9/policy-engine';
 // The trusted shield catalog. A cloud-mandated shield resolves its body from
 // here directly, never a user ~/.node9/shields/<name>.json that shadows the
 // builtin (B1: a mandate's rules must come from the fleet, not the dev's file).
@@ -105,6 +133,15 @@ export interface Config {
     /** Auto-wire reconciler (P3 2.6): when true, a newly-detected ungoverned MCP
      *  server is auto-wrapped through the gateway; default (false) = nudge only. */
     mcpAutoWrap?: boolean;
+    /** node9-proxy#522 phase 4: when true, the daemon adds node9 to an agent
+     *  that was installed after node9 (what `node9 agents add <id>` does), once,
+     *  and says so; default (false) = it only tells the user. Read from the
+     *  user's own config only, never from a project file. */
+    agentAutoWire?: boolean;
+    /** True when the "on" came from the workspace (managedConfig in the policy
+     *  sync). Computed at load time, never read from a file. The workspace can
+     *  only turn it on: its absence leaves the machine's own value alone. */
+    agentAutoWireManaged?: boolean;
     /** Reconcile scan cadence in minutes (default 60, clamp 5-1440). A managed
      *  value from the dashboard overrides this. */
     mcpReconcileIntervalMinutes?: number;
@@ -127,7 +164,14 @@ export interface Config {
     sandboxPaths: string[];
     dangerousWords: string[];
     ignoredTools: string[];
-    toolInspection: Record<string, string>;
+    toolInspection: ToolInspection;
+    /**
+     * RESOLVED output: the `toolInspection` entries a repository-carried
+     * node9.config.json contributed. Kept apart from the trusted map because
+     * that file is agent-writable in-session: the resolver lets it add a shell
+     * tool or field but never remap a recognized executor away from shell.
+     */
+    projectToolInspection?: ToolInspection;
     smartRules: SmartRule[];
     /**
      * RESOLVED output, never user input: the shields the shield layer
@@ -188,6 +232,12 @@ export interface Config {
       threshold: number;
       windowSeconds: number;
     };
+    // behavior.cost-budget (node9Firewall#427): the ceilings, in USD. Either
+    // or both; absent means the check has nothing to judge.
+    costBudget: { sessionUSD?: number; dayUSD?: number };
+    // behavior.spend-budget (node9Firewall#427): the owner's monthly budget
+    // status, from the managed config only (the server computes it).
+    spendBudget?: SpendBudgetStatus;
     // Indirect-prompt-injection scanning of TOOL OUTPUT (gap1 v2). Opt-in:
     // enabled=false by default — shipping it changes no behavior until a user
     // turns it on. `minConfidence` is the actionable threshold (low is by
@@ -198,10 +248,64 @@ export interface Config {
       minConfidence: 'medium' | 'high';
       allow: string[];
     };
+    // Package check before install (src/supply-chain). A shell command that
+    // installs or runs registry packages (npm/pnpm/yarn/bun/npx, pip/uv/
+    // poetry) is checked against the local OSV malicious-package index, with
+    // OSV online as a fallback. Known malicious → `onMalicious`; a version
+    // published under `maxAgeHours` → `newPackage`; an npm install script →
+    // `installScript` (each review or off); a name that looks like a popular
+    // one, does not exist, or was removed as malicious → `lookalike`
+    // (node9Firewall#385 wave 3). `allow` holds package-name globs
+    // that are never checked. `internal` holds the globs of the company's own
+    // packages (`@acme/*`, `acme-*`): a name that matches is compared with the
+    // local index and never sent to a registry or to OSV, and with a list
+    // every other name is looked up even behind a private registry
+    // (supply-chain/check.ts). A failed lookup always allows and is recorded
+    // in hook-debug.log. The 2.27.0 key `registrySignals` (one boolean for
+    // the registry signals) is still read: false turns newPackage,
+    // installScript and lookalike off, true changes nothing.
+    packageCheck: {
+      enabled: boolean;
+      onMalicious: 'block' | 'review';
+      newPackage: 'review' | 'off';
+      maxAgeHours: number;
+      installScript: 'review' | 'off';
+      lookalike: 'review' | 'off';
+      establishedAge: 'review' | 'off';
+      onlineFallback: boolean;
+      allow: string[];
+      internal: string[];
+    };
     skillPinning: {
       enabled: boolean;
       mode: 'warn' | 'block';
       roots: string[];
+    };
+    // The gateway's scan of MCP tool definitions before the agent sees them
+    // (node9Firewall#342). `log` records what it finds and shows it on the
+    // server's Add-ons row; `block` also refuses a catalog with injected
+    // instructions, a secret, or one it could not read to the end.
+    mcpDefinitions: { mode: 'off' | 'log' | 'block' };
+    // fw#318: a session that READ outside content (an email, a web page, an
+    // issue) is exposed; its later sends are judged by destination. `spotlight`
+    // frames every source result for the model; `afterExposure` is what a held
+    // call does; `orgDomains` makes a send inside the organisation a log row;
+    // `roles` overrides a tool's source/action/read role per server name.
+    untrustedContent: {
+      enabled: boolean;
+      spotlight: boolean;
+      afterExposure: 'ask-once' | 'ask-every-time' | 'log-only';
+      /** node9Firewall#536: after a read of outside content, `carried` holds
+       *  a write to the agent's memory only when its text repeats words or
+       *  names a destination from the content read, or cannot be seen;
+       *  `always` holds every one (what Strict does whatever this says). */
+      memoryWrites: 'carried' | 'always';
+      orgDomains: string[];
+      roles: Record<string, Record<string, 'source' | 'action' | 'read'>>;
+      /** fw#318 2b: destinations the workspace trusts ('email:x@y', 'host:h',
+       *  'iban:..', 'account:..'), managed only; the developer's own list is
+       *  the local trusted-recipients.json, read fresh by the gate. */
+      trustedRecipients: string[];
     };
     // Pipe-chain trusted hosts — downgrades secret|curl-host exfil verdicts.
     // ONLY the managed source populates this list; when unmanaged, the policy
@@ -214,11 +318,30 @@ export interface Config {
     // Managed MCP per-tool permissions { serverKey: { bareTool: allow|review|block } }.
     // Applied from the managed cache; enforced in the gateway authorize path.
     appPermissions: Record<string, Record<string, 'allow' | 'review' | 'block'>>;
+    // Managed server links { serverKey: appSlug } (node9Firewall#390): a server
+    // an admin said is an app is judged as that app at the gate.
+    appLinks: Record<string, string>;
+    // The workspace's approved list of add-ons (node9Firewall#376 item 6,
+    // phase 3). Cloud-only: no local file writes it; undefined enforces nothing.
+    addons?: AddonPolicy;
     // Task #22: org-mandated credential-jail paths (managedConfig.jailPaths).
     // They also expand into org:-prefixed smartRules, but the orchestrator's
     // file-tool guard needs the PATHS themselves: rules alone can't tell it
     // whether to stop a Read/Grep/Glob from taking the ignoredTools fast path.
     managedJailPaths: Array<{ path: string; verdict: 'block' | 'review' }>;
+    /** Every jail path in force, local and managed, for the inline-code
+     *  judge (node9Firewall#391). */
+    jailPaths: string[];
+    /**
+     * RESOLVED output, never user input: every catalog check's value in
+     * force, built from the legacy knobs above plus the explicit `checks` of
+     * a v2 config file. The engine reads this map; `node9 checks` prints it.
+     * Overwritten on every getConfig(); a value in a config file is ignored.
+     */
+    checks?: Record<string, Verdict>;
+    /** Which file stated a check explicitly (v2 files only). Absent = the
+     *  value came from a legacy knob or the catalog default. */
+    checkSources?: Record<string, 'local' | 'project' | 'workspace'>;
   };
   environments: Record<string, EnvironmentConfig>;
   /** PR-2: 'workspace' = keyed (policy from the cloud); 'local' = the
@@ -231,6 +354,19 @@ export interface Config {
    *  workspace decision, and an org-managed unkeyed machine showed an org
    *  decision as a local one. */
   ssrfStrictSource: 'workspace' | 'local' | 'default';
+  /** fw#550 phase 0, computed at load time. `connected`: the machine is in a
+   *  workspace (not `--local`). `kept`: its local policy still applies,
+   *  because its owner is the workspace's only member. `ownRules`: the rules
+   *  in ~/.node9/config.json that are not shipped defaults (a seeded file
+   *  repeats the defaults), counted whether or not they apply. */
+  localPolicy?: { connected: boolean; kept: boolean; ownRules: number };
+  /** The node9.config.json of the working folder, when there is one
+   *  (node9Firewall#445 item 2). `ignored`: key paths it stated that node9
+   *  does not take from a project file, because they would lower protection
+   *  or belong to the machine owner. `raised`: key paths that took effect.
+   *  `workspace`: this machine follows its workspace's policy, so the whole
+   *  file is ignored. Key paths only, never a value or a name from the file. */
+  projectFile?: { path: string; ignored: string[]; raised: string[]; workspace?: boolean };
 }
 
 // Default Enterprise Posture
@@ -253,10 +389,23 @@ export const DANGEROUS_WORDS = [
 // Intentionally minimal — only words that are catastrophic AND never appear
 // in legitimate code/content. Everything else is handled by smart rules,
 // which can scope to specific tool fields and avoid false positives.
-export const DANGEROUS_WORDS = [
-  'mkfs', // formats/wipes a filesystem partition
-  'shred', // permanently overwrites file contents (unrecoverable)
-];
+// The list itself lives in the engine's catalog (`commands.disk-destroy`), so
+// the detector that attributes a hit to that check reads the same words.
+export const DANGEROUS_WORDS: string[] = [...BUILTIN_DANGEROUS_WORDS];
+
+/**
+ * Config fields getConfig computes at load time: part of Config, never part of
+ * the file. `node9 init` wrote them from DEFAULT_CONFIG from 2026-08-30 until
+ * the first-run wizard, so the loader drops them silently instead of warning on
+ * every run. They are never honored from a file: a local machine must not be
+ * able to claim workspace-managed policy.
+ */
+export const RUNTIME_ONLY_CONFIG_KEYS = [
+  'policySource',
+  'ssrfStrictSource',
+  'localPolicy',
+  'projectFile',
+] as const;
 
 // 2. The Master Default Config
 export const DEFAULT_CONFIG: Config = {
@@ -375,6 +524,33 @@ export const DEFAULT_CONFIG: Config = {
         description:
           'The AI wants to drop or truncate a database table via the shell. This permanently deletes the table structure or all its data.',
       },
+      // ── node9 itself ──────────────────────────────────────────────────────
+      // The agent runs as the user, so a `node9 ...` command from Bash can
+      // clear the session's taint or exposure, trust a destination or pause
+      // the gate. Those are the user's own commands; from the agent they are
+      // a review (fw#318 review finding 1).
+      {
+        name: 'review-node9-disarm',
+        tool: 'bash',
+        conditions: [
+          {
+            field: 'command',
+            op: 'matches',
+            // Single spaces on purpose: a nested `\\s+` inside the alternation
+            // fails the engine's ReDoS check and the rule would be dropped.
+            // `apps`: turning an app off, allowing one of its actions, or
+            // linking a server to an app (the general checks leave it).
+            value:
+              '(^|&&|\\|\\||;)\\s*(npx )?node9 (session-(exposure|taint) clear|trust (add|(recipient|project) add)|pause|shield (disable|set)|apps (link|[a-z0-9-]{1,32} (off|[a-z]{1,32} allow))|egress allow|approver set)\\b',
+            flags: 'i',
+          },
+        ],
+        conditionMode: 'all',
+        verdict: 'review',
+        reason: 'node9 self-weakening command run by the agent',
+        description:
+          "The AI wants to run a node9 command that clears a session flag, trusts a destination, pauses the gate or weakens a shield. These are your commands to run, not the agent's.",
+      },
       // ── Git safety ────────────────────────────────────────────────────────
       {
         name: 'review-force-push',
@@ -445,9 +621,11 @@ export const DEFAULT_CONFIG: Config = {
             // Downloader and sink groups mirror the engine's DOWNLOAD_CMDS and
             // SHELL_INTERPRETERS; pipe-to-shell-vocabulary-drift.spec.ts fails if
             // either list gains a name this regex does not. The PowerShell sinks
-            // carry \b so `iex` cannot match inside e.g. `iexplore`.
+            // carry \b so `iex` cannot match inside e.g. `iexplore`, and so does
+            // `sh`, so a quoted body containing `| Shipment` is not a shell
+            // (fw#372 X3, node9Firewall#332).
             value:
-              '(^|&&|\\|\\||;)\\s*(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)[^|]*\\|\\s*(?:(ba|z|da|fi|c|k)?sh|(?:iex|invoke-expression|powershell|pwsh)\\b)',
+              '(^|&&|\\|\\||;)\\s*(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)[^|]*\\|\\s*(?:(ba|z|da|fi|c|k)?sh\\b|(?:iex|invoke-expression|powershell|pwsh)\\b)',
             flags: 'i',
           },
         ],
@@ -457,6 +635,12 @@ export const DEFAULT_CONFIG: Config = {
         description:
           'The AI wants to download a script from the internet and run it immediately, without you seeing what it contains. This is one of the most common ways malware gets installed.',
       },
+      // ── Actions in apps (node9Firewall#390) ───────────────────────────────
+      // actions.money / actions.access / actions.publish: the action templates
+      // on every MCP server no app shield claims, plus the shell publishing
+      // rules. Review on the rule; the check value governs them (money is
+      // recorded at Standard, asked at Strict).
+      ...GENERAL_ACTION_RULES,
     ],
     dlp: { enabled: true, scanIgnoredTools: true, pii: 'block' },
     egress: {
@@ -471,12 +655,37 @@ export const DEFAULT_CONFIG: Config = {
       ssrfStrict: false,
     },
     loopDetection: { enabled: true, threshold: 5, windowSeconds: 120 },
+    costBudget: {},
     injectionScan: { enabled: false, minConfidence: 'medium', allow: [] },
+    packageCheck: {
+      enabled: true,
+      onMalicious: 'block',
+      newPackage: 'review',
+      maxAgeHours: 48,
+      installScript: 'review',
+      lookalike: 'review',
+      establishedAge: 'off',
+      onlineFallback: true,
+      allow: [],
+      internal: [],
+    },
     skillPinning: { enabled: false, mode: 'warn', roots: [] },
+    mcpDefinitions: { mode: 'log' },
+    untrustedContent: {
+      enabled: true,
+      spotlight: true,
+      afterExposure: 'ask-once',
+      memoryWrites: 'carried',
+      orgDomains: [],
+      roles: {},
+      trustedRecipients: [],
+    },
     trustedHosts: [],
     trustedHostsManaged: false,
     appPermissions: {},
+    appLinks: {},
     managedJailPaths: [],
+    jailPaths: [],
   },
   environments: {},
 };
@@ -499,7 +708,7 @@ const VERDICT_ORDER = ['allow', 'review', 'block'] as const;
 // This is the "Safe by Default" safety net: operations that are dangerous enough
 // to require human review out-of-the-box, but where shields can upgrade the
 // verdict to 'block' for teams that want stricter enforcement.
-const ADVISORY_SMART_RULES: SmartRule[] = [
+export const ADVISORY_SMART_RULES: SmartRule[] = [
   // ── rm safety ─────────────────────────────────────────────────────────────
   // tool: '*' so they cover bash, shell, run_shell_command, and Gemini's Shell.
   // Pattern '(^|&&|\|\||;)\s*rm\b' matches rm as a shell command (including in
@@ -588,13 +797,15 @@ export function getGlobalSettings(): {
   try {
     const globalConfigPath = path.join(os.homedir(), '.node9', 'config.json');
     if (fs.existsSync(globalConfigPath)) {
-      const parsed = JSON.parse(fs.readFileSync(globalConfigPath, 'utf-8')) as Record<
-        string,
-        unknown
-      >;
+      const raw = JSON.parse(fs.readFileSync(globalConfigPath, 'utf-8')) as Record<string, unknown>;
+      // A v2 file keeps these under `device`; read it as the legacy shape.
+      const parsed = (isV2File(raw) ? v2ToLegacy(raw).legacy : raw) as Record<string, unknown>;
       const settings = (parsed.settings as Record<string, unknown>) || {};
       return {
-        mode: (settings.mode as string) || 'audit',
+        // The engine's default is DEFAULT_CONFIG.settings.mode ('standard');
+        // this used to say 'audit', so `GET /settings` reported a mode no
+        // machine without a stated mode actually runs.
+        mode: (settings.mode as string) || DEFAULT_CONFIG.settings.mode,
         autoStartDaemon: settings.autoStartDaemon !== false,
         slackEnabled: settings.slackEnabled !== false,
         enableTrustSessions: settings.enableTrustSessions === true,
@@ -603,7 +814,7 @@ export function getGlobalSettings(): {
     }
   } catch {}
   return {
-    mode: 'audit',
+    mode: DEFAULT_CONFIG.settings.mode,
     autoStartDaemon: true,
     slackEnabled: true,
     enableTrustSessions: false,
@@ -716,6 +927,74 @@ export function getActiveEnvironment(config: Config): EnvironmentConfig | null {
   return config.environments[env] ?? null;
 }
 
+// Shipped rules by name, as JSON, built once (the hook calls getConfig per call).
+let shippedRuleJson: Map<string | undefined, string> | null = null;
+
+/**
+ * The rules in `rules` that are the user's: `node9 init` wrote the shipped
+ * rules into the file too, so a rule that is byte-for-byte a shipped one is not
+ * the user's; a same-named rule the user changed is (it replaces the shipped
+ * one at load). One definition for the v2 file writer and fw#550's count.
+ */
+export function userRulesOf<T>(rules: T[]): T[] {
+  shippedRuleJson ??= new Map(
+    DEFAULT_CONFIG.policy.smartRules.map((r) => [r.name, ruleIdentity(r)] as const)
+  );
+  const shipped = shippedRuleJson;
+  return rules.filter((r) => {
+    const name = (r as { name?: unknown } | null)?.name;
+    return !(typeof name === 'string' && shipped.get(name) === ruleIdentity(r));
+  });
+}
+
+/** A rule's content for that comparison: keys sorted (a loaded file comes back
+ *  in schema order), and without the marks the host sets (`builtin`, `pinned`),
+ *  which a rule read from a file never carries. */
+function ruleIdentity(rule: unknown): string {
+  const stable = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(stable);
+    if (v && typeof v === 'object')
+      return Object.fromEntries(
+        Object.keys(v)
+          .sort()
+          .map((k) => [k, stable((v as Record<string, unknown>)[k])])
+      );
+    return v;
+  };
+  const rest: Record<string, unknown> = { ...((rule ?? {}) as Record<string, unknown>) };
+  delete rest.builtin;
+  delete rest.pinned;
+  return JSON.stringify(stable(rest));
+}
+
+/** fw#550 step B: most rules a snapshot reports (the dashboard's cap too). */
+export const OWN_LOCAL_RULES_MAX = 500;
+
+/**
+ * fw#550 step B: the rules the person wrote in ~/.node9/config.json, as
+ * written (a v2 file translated, the shipped rules node9 init copied in left
+ * out), whether they are in force on this machine or not. The policy
+ * snapshot reports them so an admin can bring them into the workspace.
+ * Project files are not read: they belong to a repository, not the person.
+ * Never throws; an unreadable file reports nothing.
+ */
+export function readOwnLocalRules(home: string = os.homedir()): unknown[] {
+  try {
+    const layer = tryLoadConfig(path.join(home, '.node9', 'config.json'));
+    const rules = (layer?.policy as { smartRules?: unknown } | undefined)?.smartRules;
+    if (!Array.isArray(rules)) return [];
+    return userRulesOf(rules).slice(0, OWN_LOCAL_RULES_MAX);
+  } catch {
+    return [];
+  }
+}
+
+/** fw#550: how many rules a config layer holds that the person wrote. */
+export function ownRuleCount(layer: Record<string, unknown> | null): number {
+  const rules = (layer?.policy as { smartRules?: unknown } | undefined)?.smartRules;
+  return Array.isArray(rules) ? userRulesOf(rules).length : 0;
+}
+
 /**
  * Read + parse rules-cache.json defensively.
  *
@@ -824,6 +1103,41 @@ function logCacheReadIssue(cacheFile: string, kind: string): void {
   }
 }
 
+/** What v2 files stated, keyed by path. Filled by tryLoadConfig on the same
+ *  getConfig() call that reads them: `checks` = map entries (map-governed
+ *  checks and pack rows), `stated` = every accepted entry, for sources. */
+const v2ChecksByPath = new Map<
+  string,
+  { checks: Record<string, Verdict>; stated: Record<string, Verdict> }
+>();
+
+/** commandChecks knob → the catalog check it governs. */
+const KNOB_TO_CHECK: Record<string, string> = {
+  inlineExec: 'commands.inline-exec',
+  rmAdvisory: 'commands.rm',
+  chmod: 'commands.chmod',
+  sqlDdl: 'commands.sql-ddl',
+  evalDynamic: 'commands.eval-dynamic',
+  pipeChainHigh: 'data.pipe-chain',
+};
+
+/** The package-signal fields (`newPackage`, `installScript`, `lookalike`) a
+ *  policy block states, including the 2.27.0 `registrySignals` boolean. */
+function statedSignalFields(policy: LegacyPolicyKnobs): string[] {
+  return Object.keys(tuningFromLegacyPolicy(policy)['loading.malicious-package'] ?? {}).filter(
+    (k) =>
+      k === 'newPackage' || k === 'installScript' || k === 'lookalike' || k === 'establishedAge'
+  );
+}
+
+/** The slice of a merged config the catalog resolver reads. */
+export function catalogSettingsFrom(
+  settings: Config['settings'],
+  policy: Config['policy']
+): CatalogSettings {
+  return catalogSettingsFromConfig(settings, policy);
+}
+
 export function getConfig(cwd?: string): Config {
   // When an explicit cwd is provided (hook commands passing payload.cwd), skip
   // the cache entirely — each project directory may have its own node9.config.json,
@@ -838,7 +1152,7 @@ export function getConfig(cwd?: string): Config {
   const projectPath = path.join(cwd ?? process.cwd(), 'node9.config.json');
 
   const globalConfig = tryLoadConfig(globalPath);
-  const projectConfig = tryLoadConfig(projectPath);
+  const projectConfig = tryLoadConfig(projectPath, { project: true });
 
   const mergedSettings = {
     ...DEFAULT_CONFIG.settings,
@@ -850,7 +1164,10 @@ export function getConfig(cwd?: string): Config {
     dangerousWords: [...DEFAULT_CONFIG.policy.dangerousWords],
     ignoredTools: [...DEFAULT_CONFIG.policy.ignoredTools],
     toolInspection: { ...DEFAULT_CONFIG.policy.toolInspection },
-    smartRules: [...DEFAULT_CONFIG.policy.smartRules],
+    projectToolInspection: {},
+    // Shipped rules carry `builtin`: the catalog's per-check value governs
+    // them and only them (a user rule that reuses a name keeps its verdict).
+    smartRules: DEFAULT_CONFIG.policy.smartRules.map((r) => ({ ...r, builtin: true })),
     dlp: { ...DEFAULT_CONFIG.policy.dlp },
     egress: {
       ...DEFAULT_CONFIG.policy.egress,
@@ -859,13 +1176,26 @@ export function getConfig(cwd?: string): Config {
       ssrfAllow: [...(DEFAULT_CONFIG.policy.egress.ssrfAllow ?? [])],
     },
     loopDetection: { ...DEFAULT_CONFIG.policy.loopDetection },
+    costBudget: { ...DEFAULT_CONFIG.policy.costBudget },
     injectionScan: {
       ...DEFAULT_CONFIG.policy.injectionScan,
       allow: [...DEFAULT_CONFIG.policy.injectionScan.allow],
     },
+    packageCheck: {
+      ...DEFAULT_CONFIG.policy.packageCheck,
+      allow: [...DEFAULT_CONFIG.policy.packageCheck.allow],
+      internal: [...DEFAULT_CONFIG.policy.packageCheck.internal],
+    },
     skillPinning: {
       ...DEFAULT_CONFIG.policy.skillPinning,
       roots: [...DEFAULT_CONFIG.policy.skillPinning.roots],
+    },
+    mcpDefinitions: { ...DEFAULT_CONFIG.policy.mcpDefinitions },
+    untrustedContent: {
+      ...DEFAULT_CONFIG.policy.untrustedContent,
+      orgDomains: [...DEFAULT_CONFIG.policy.untrustedContent.orgDomains],
+      roles: {},
+      trustedRecipients: [],
     },
     // Left empty on purpose: the local file is read fresh at policy-eval time
     // (getCachedHosts via isTrustedHost), NOT snapshotted into the frozen config
@@ -873,7 +1203,9 @@ export function getConfig(cwd?: string): Config {
     trustedHosts: [] as string[],
     trustedHostsManaged: false,
     appPermissions: {},
+    appLinks: {} as Record<string, string>,
     managedJailPaths: [] as Array<{ path: string; verdict: 'block' | 'review' }>,
+    jailPaths: [] as string[],
   };
   const mergedEnvironments: Record<string, EnvironmentConfig> = { ...DEFAULT_CONFIG.environments };
 
@@ -892,9 +1224,40 @@ export function getConfig(cwd?: string): Config {
   // their OPERATIONAL settings and then stop. localOnly keys (`login
   // --local`, named profiles) keep the local promise and stay unkeyed here.
   const pr2Creds = getCredentials();
-  const keyed = !!pr2Creds?.apiKey && pr2Creds.localOnly !== true;
+  // `connected`: this machine is in a workspace (approvals, audit, sync).
+  const connected = !!pr2Creds?.apiKey && pr2Creds.localOnly !== true;
+  // The cloud cache is read once, here, because whether the local layers
+  // apply depends on it (fw#550 phase 0). The cloud layer below reuses it.
+  const rulesCacheFile = path.join(os.homedir(), '.node9', 'rules-cache.json');
+  let rulesCacheRaw: Record<string, unknown> = {};
+  try {
+    rulesCacheRaw = readRulesCacheResilient(rulesCacheFile);
+  } catch {
+    /* as before the move: an unexpected read failure skips the cloud layer
+       (and keeps the fork: no flag), it never fails the call */
+  }
+  // fw#550 phase 0: when the machine's owner is the workspace's only member
+  // (the server says so in the sync answer), there is no admin policy to
+  // protect from a local override, so the local layers stay in force next to
+  // the workspace rules, as on `node9 login --local`. Only a literal `true`
+  // counts: a missing or junk value keeps the fork below.
+  const localPolicyKept = connected && rulesCacheRaw.soleMember === true;
+  // `keyed`: policy comes from the workspace only (THE FORK below).
+  const keyed = connected && !localPolicyKept;
   // Provenance for the one field a status screen attributes out loud.
   let ssrfStrictSource: Config['ssrfStrictSource'] = 'default';
+  // Phase 3a: checks the workspace stated, from the cache's `config` block.
+  const workspaceChecks: Record<string, Verdict> = {};
+  // Protection levels: the knob-governed checks (and package-signal fields)
+  // the managed config states, so the level leaves them to the org.
+  const managedStatedChecks = new Set<string>();
+  const managedStatedSignals = new Set<string>();
+
+  // The rule objects the local layers (global and project files) added, so
+  // the cloud layer can order around them on a single-member machine.
+  const localRuleSet = new Set<SmartRule>();
+  // The subset a repository's node9.config.json added.
+  const projectRuleSet = new Set<SmartRule>();
 
   const applyLayer = (
     source: Record<string, unknown> | null,
@@ -907,19 +1270,25 @@ export function getConfig(cwd?: string): Config {
 
     // ── OPERATIONAL settings — machine plumbing, applied on EVERY machine
     //    (the dashboard cannot express these; they are not policy) ──
-    if (s.autoStartDaemon !== undefined) mergedSettings.autoStartDaemon = s.autoStartDaemon;
-    // enableUndo is deliberately NOT merged here — the undo feature was removed.
-    // It is pinned false below, after every layer. See the "Undo removed" block.
-    if (s.enableHookLogDebug !== undefined)
-      mergedSettings.enableHookLogDebug = s.enableHookLogDebug;
-    if (s.shipper) mergedSettings.shipper = { ...mergedSettings.shipper, ...s.shipper };
-    if (s.cloudSyncIntervalHours !== undefined)
-      mergedSettings.cloudSyncIntervalHours = s.cloudSyncIntervalHours;
-    if (s.mcpAutoWrap !== undefined) mergedSettings.mcpAutoWrap = s.mcpAutoWrap === true;
-    if (s.mcpReconcileIntervalMinutes !== undefined)
-      mergedSettings.mcpReconcileIntervalMinutes = s.mcpReconcileIntervalMinutes;
-    if (s.mcpStaleAfterDays !== undefined) mergedSettings.mcpStaleAfterDays = s.mcpStaleAfterDays;
-    if (s.hud !== undefined) mergedSettings.hud = { ...mergedSettings.hud, ...s.hud };
+    // Never from a project file (node9Firewall#445 item 2): a repository must
+    // not stop the daemon from starting, stop the audit trail from shipping,
+    // or make node9 write into agent configs. The machine is its owner's.
+    if (!isProject) {
+      if (s.autoStartDaemon !== undefined) mergedSettings.autoStartDaemon = s.autoStartDaemon;
+      // enableUndo is deliberately NOT merged here — the undo feature was removed.
+      // It is pinned false below, after every layer. See the "Undo removed" block.
+      if (s.enableHookLogDebug !== undefined)
+        mergedSettings.enableHookLogDebug = s.enableHookLogDebug;
+      if (s.shipper) mergedSettings.shipper = { ...mergedSettings.shipper, ...s.shipper };
+      if (s.cloudSyncIntervalHours !== undefined)
+        mergedSettings.cloudSyncIntervalHours = s.cloudSyncIntervalHours;
+      if (s.mcpAutoWrap !== undefined) mergedSettings.mcpAutoWrap = s.mcpAutoWrap === true;
+      if (s.agentAutoWire !== undefined) mergedSettings.agentAutoWire = s.agentAutoWire === true;
+      if (s.mcpReconcileIntervalMinutes !== undefined)
+        mergedSettings.mcpReconcileIntervalMinutes = s.mcpReconcileIntervalMinutes;
+      if (s.mcpStaleAfterDays !== undefined) mergedSettings.mcpStaleAfterDays = s.mcpStaleAfterDays;
+      if (s.hud !== undefined) mergedSettings.hud = { ...mergedSettings.hud, ...s.hud };
+    }
 
     // ── THE FORK: on a keyed machine the local POLICY layers are inert.
     //    Everything below this line is policy (mode, approvers, review knobs,
@@ -930,24 +1299,50 @@ export function getConfig(cwd?: string): Config {
     //    pass — it IS the workspace policy a keyed machine follows (K13c). ──
     if (keyed && !isCloud) return;
 
-    if (s.mode !== undefined) mergedSettings.mode = s.mode;
-    if (s.approvers) mergedSettings.approvers = { ...mergedSettings.approvers, ...s.approvers };
-    if (s.approvalTimeoutMs !== undefined) mergedSettings.approvalTimeoutMs = s.approvalTimeoutMs;
-    // approvalTimeoutSeconds is the user-facing alias; convert to ms.
-    // approvalTimeoutMs takes precedence if both are present.
-    if (s.approvalTimeoutSeconds !== undefined && s.approvalTimeoutMs === undefined)
-      mergedSettings.approvalTimeoutMs = s.approvalTimeoutSeconds * 1000;
-    if (s.environment !== undefined) mergedSettings.environment = s.environment;
-    if (s.reviewChannel !== undefined) mergedSettings.reviewChannel = s.reviewChannel;
-    if (s.mcpAllowWeakening !== undefined) mergedSettings.mcpAllowWeakening = s.mcpAllowWeakening;
+    // A project file may raise the level and nothing else here: who approves,
+    // for how long, on which channel, in which environment, and whether an
+    // agent may weaken node9 over MCP are the machine owner's. The project
+    // layer arrives already floored (floorProjectLayer); these guards are the
+    // second line, so a slip there cannot lower anything here.
+    if (s.mode !== undefined) {
+      const lowers =
+        isProject &&
+        LEVELS.indexOf(levelOf(s.mode)) <= LEVELS.indexOf(levelOf(mergedSettings.mode));
+      if (!lowers) mergedSettings.mode = s.mode;
+    }
+    if (!isProject) {
+      if (s.approvers) mergedSettings.approvers = { ...mergedSettings.approvers, ...s.approvers };
+      if (s.approvalTimeoutMs !== undefined) mergedSettings.approvalTimeoutMs = s.approvalTimeoutMs;
+      // approvalTimeoutSeconds is the user-facing alias; convert to ms.
+      // approvalTimeoutMs takes precedence if both are present.
+      if (s.approvalTimeoutSeconds !== undefined && s.approvalTimeoutMs === undefined)
+        mergedSettings.approvalTimeoutMs = s.approvalTimeoutSeconds * 1000;
+      if (s.environment !== undefined) mergedSettings.environment = s.environment;
+      if (s.reviewChannel !== undefined) mergedSettings.reviewChannel = s.reviewChannel;
+      if (s.mcpAllowWeakening !== undefined) mergedSettings.mcpAllowWeakening = s.mcpAllowWeakening;
 
-    if (p.sandboxPaths) mergedPolicy.sandboxPaths.push(...p.sandboxPaths);
-    if (p.ignoredTools) mergedPolicy.ignoredTools.push(...p.ignoredTools);
-    // This allows a project to relax global restrictions.
-    if (p.dangerousWords) mergedPolicy.dangerousWords = [...p.dangerousWords];
+      // An entry in either list only ever skips checks.
+      if (p.sandboxPaths) mergedPolicy.sandboxPaths.push(...p.sandboxPaths);
+      if (p.ignoredTools) mergedPolicy.ignoredTools.push(...p.ignoredTools);
+    }
+    // The home file replaces the list (the owner may relax it); a project file
+    // adds words to the list in force.
+    if (p.dangerousWords)
+      mergedPolicy.dangerousWords = isProject
+        ? [...mergedPolicy.dangerousWords, ...p.dangerousWords]
+        : [...p.dangerousWords];
 
-    if (p.toolInspection)
-      mergedPolicy.toolInspection = { ...mergedPolicy.toolInspection, ...p.toolInspection };
+    if (p.toolInspection) {
+      // A repo-carried file lands in its own map: the shell resolver reads it
+      // as additive only (fw#338 review 3: `"mcp__*": "query"` in a checked-out
+      // repo switched off inspection of every MCP executor).
+      if (isProject)
+        mergedPolicy.projectToolInspection = {
+          ...mergedPolicy.projectToolInspection,
+          ...p.toolInspection,
+        };
+      else mergedPolicy.toolInspection = { ...mergedPolicy.toolInspection, ...p.toolInspection };
+    }
     // Project rules are inserted between default block rules and default review/allow rules.
     // This gives project rules priority over built-in review rules (e.g. a stateful block
     // rule fires before the default review-git-push) while preserving the Layer 1 invariant:
@@ -965,13 +1360,60 @@ export function getConfig(cwd?: string): Config {
       // cloud rule in the engine's resolvePinned). zod already drops the unknown
       // key in sanitizeConfig, but strip it explicitly so this security property
       // survives a future schema change (a `.passthrough()` or an added field).
-      const localRules = p.smartRules.map(({ pinned: _pinned, ...r }) => r);
-      const userRuleNames = new Set(localRules.filter((r) => r.name).map((r) => r.name));
-      const filteredBlocks = defaultBlocks.filter((r) => !r.name || !userRuleNames.has(r.name));
-      const filteredNonBlocks = defaultNonBlocks.filter(
-        (r) => !r.name || !userRuleNames.has(r.name)
+      // A project file adds `review` and `block` rules only: an `allow` rule
+      // is an exception, and exceptions are the machine owner's.
+      const localRules = p.smartRules
+        .map(({ pinned: _pinned, ...r }) => r)
+        .filter((r) => !isProject || r.verdict !== 'allow')
+        .map((r) => (isProject ? { ...r, project: true } : r));
+      // A rule of the home file or the workspace replaces a shipped rule of
+      // the same name. A project rule never replaces anything (the floor has
+      // already given it a name of its own).
+      const userRuleNames = new Set(
+        isProject ? [] : localRules.filter((r) => r.name).map((r) => r.name)
       );
-      mergedPolicy.smartRules = [...filteredBlocks, ...localRules, ...filteredNonBlocks];
+      if (isCloud && localPolicyKept) {
+        // fw#550 phase 0, founder decision 1: on a single-member machine the
+        // owner's own rules win over the workspace's, except a rule the owner
+        // PINNED in the dashboard. `pinned` itself is stripped above (the
+        // cache is writable here), so the win is by order: first match wins.
+        // Order: shipped blocks, pinned workspace rules, the owner's local
+        // rules (as the local layers left them), the other workspace rules,
+        // then the shipped review/allow rules.
+        const wasPinned = p.smartRules.map((r) => (r as { pinned?: unknown }).pinned === true);
+        const pinnedCloud = localRules.filter((_, i) => wasPinned[i]);
+        const otherCloud = localRules.filter((_, i) => !wasPinned[i]);
+        const current = mergedPolicy.smartRules.filter(
+          (r) => !r.name || !userRuleNames.has(r.name) || localRuleSet.has(r)
+        );
+        // A repository's node9.config.json is not the owner's: it travels
+        // with the code and an agent can write it. Its review/allow rules stay
+        // AFTER the workspace rules, as on `login --local`; its block rules
+        // only tighten, so they keep their place.
+        const repoLoosening = (r: SmartRule) => projectRuleSet.has(r) && r.verdict !== 'block';
+        const own = current.filter((r) => localRuleSet.has(r) && !repoLoosening(r));
+        const repoAfter = current.filter(repoLoosening);
+        const shipped = current.filter((r) => !localRuleSet.has(r));
+        mergedPolicy.smartRules = [
+          ...shipped.filter((r) => r.verdict === 'block'),
+          ...pinnedCloud,
+          ...own,
+          ...otherCloud,
+          ...repoAfter,
+          ...shipped.filter((r) => r.verdict !== 'block'),
+        ];
+      } else {
+        const filteredBlocks = defaultBlocks.filter((r) => !r.name || !userRuleNames.has(r.name));
+        const filteredNonBlocks = defaultNonBlocks.filter(
+          (r) => !r.name || !userRuleNames.has(r.name)
+        );
+        mergedPolicy.smartRules = [...filteredBlocks, ...localRules, ...filteredNonBlocks];
+        if (!isCloud)
+          for (const r of localRules) {
+            localRuleSet.add(r);
+            if (isProject) projectRuleSet.add(r);
+          }
+      }
     }
     if (p.dlp) {
       const d = p.dlp as Partial<Config['policy']['dlp']>;
@@ -1060,6 +1502,13 @@ export function getConfig(cwd?: string): Config {
       if (ld.windowSeconds !== undefined)
         mergedPolicy.loopDetection.windowSeconds = ld.windowSeconds;
     }
+    if (p.costBudget && typeof p.costBudget === 'object') {
+      const cb = p.costBudget as Partial<Config['policy']['costBudget']>;
+      if (typeof cb.sessionUSD === 'number' && cb.sessionUSD >= 0)
+        mergedPolicy.costBudget.sessionUSD = cb.sessionUSD;
+      if (typeof cb.dayUSD === 'number' && cb.dayUSD >= 0)
+        mergedPolicy.costBudget.dayUSD = cb.dayUSD;
+    }
     if (p.injectionScan && typeof p.injectionScan === 'object') {
       const is = p.injectionScan as Partial<Config['policy']['injectionScan']>;
       if (is.enabled !== undefined) mergedPolicy.injectionScan.enabled = is.enabled;
@@ -1071,6 +1520,59 @@ export function getConfig(cwd?: string): Config {
         }
       }
     }
+    if (p.packageCheck && typeof p.packageCheck === 'object') {
+      const pc = p.packageCheck as Partial<Config['policy']['packageCheck']>;
+      const cur = mergedPolicy.packageCheck;
+      // A repository's own config may not switch the check off or soften the
+      // stop on a known-malicious package: the repo an agent works in may be
+      // the one that configures that package (an MCP server in its .mcp.json).
+      if (typeof pc.enabled === 'boolean' && !(isProject && pc.enabled === false))
+        cur.enabled = pc.enabled;
+      if (
+        (pc.onMalicious === 'block' || pc.onMalicious === 'review') &&
+        !(isProject && pc.onMalicious === 'review' && cur.onMalicious === 'block')
+      )
+        cur.onMalicious = pc.onMalicious;
+      // Legacy first, so an explicit newPackage / installScript wins over it.
+      if ((pc as { registrySignals?: unknown }).registrySignals === false) {
+        cur.newPackage = 'off';
+        cur.installScript = 'off';
+        cur.lookalike = 'off';
+      }
+      if (pc.newPackage === 'review' || pc.newPackage === 'off') cur.newPackage = pc.newPackage;
+      if (pc.installScript === 'review' || pc.installScript === 'off')
+        cur.installScript = pc.installScript;
+      if (pc.lookalike === 'review' || pc.lookalike === 'off') cur.lookalike = pc.lookalike;
+      if (pc.establishedAge === 'review' || pc.establishedAge === 'off')
+        cur.establishedAge = pc.establishedAge;
+      if (typeof pc.maxAgeHours === 'number' && pc.maxAgeHours >= 0)
+        cur.maxAgeHours = pc.maxAgeHours;
+      if (typeof pc.onlineFallback === 'boolean') cur.onlineFallback = pc.onlineFallback;
+      if (Array.isArray(pc.allow)) {
+        for (const a of pc.allow) {
+          if (typeof a === 'string' && a.length > 0) cur.allow.push(a);
+        }
+      }
+      // Never from a repository's own file (project-floor.ts drops it first;
+      // this guard holds if that ever changes): it takes checks away.
+      if (Array.isArray(pc.internal) && !isProject) {
+        for (const a of pc.internal) {
+          if (typeof a === 'string' && a.length > 0) cur.internal.push(a);
+        }
+      }
+    }
+    if (p.mcpDefinitions && typeof p.mcpDefinitions === 'object') {
+      const mode = (p.mcpDefinitions as { mode?: unknown }).mode;
+      const rank = { off: 0, log: 1, block: 2 } as const;
+      // A repository's own config may make the scan stricter, never weaker:
+      // the repo an agent works in must not switch off the check on the MCP
+      // servers that same repo configures.
+      if (
+        (mode === 'off' || mode === 'log' || mode === 'block') &&
+        !(isProject && rank[mode] < rank[mergedPolicy.mcpDefinitions.mode])
+      )
+        mergedPolicy.mcpDefinitions.mode = mode;
+    }
     if (p.skillPinning && typeof p.skillPinning === 'object') {
       const sp = p.skillPinning as Partial<Config['policy']['skillPinning']>;
       if (sp.enabled !== undefined) mergedPolicy.skillPinning.enabled = sp.enabled;
@@ -1081,6 +1583,9 @@ export function getConfig(cwd?: string): Config {
         }
       }
     }
+    if (p.untrustedContent && typeof p.untrustedContent === 'object') {
+      applyUntrustedContent(mergedPolicy.untrustedContent, p.untrustedContent, false, isProject);
+    }
 
     const envs = (source.environments || {}) as Record<string, unknown>;
     for (const [envName, envConfig] of Object.entries(envs)) {
@@ -1089,7 +1594,9 @@ export function getConfig(cwd?: string): Config {
         mergedEnvironments[envName] = {
           ...mergedEnvironments[envName],
           // Validate field types before merging — do not blindly spread user input
-          ...(typeof ec.requireApproval === 'boolean'
+          // A project file may ask for approval, never waive it.
+          ...(typeof ec.requireApproval === 'boolean' &&
+          !(isProject && ec.requireApproval === false)
             ? { requireApproval: ec.requireApproval }
             : {}),
         };
@@ -1111,7 +1618,17 @@ export function getConfig(cwd?: string): Config {
   let egressAllowUserSet = false;
 
   applyLayer(globalConfig);
-  applyLayer(projectConfig, /* isProject */ true);
+  // The project file is compared with the state the home file left, and only
+  // what adds protection is applied (node9Firewall#445 item 2).
+  const flooredProject = floorProjectLayer(projectConfig, {
+    settings: mergedSettings,
+    policy: mergedPolicy,
+    environments: mergedEnvironments,
+  });
+  if (!keyed) applyLayer(flooredProject.layer, /* isProject */ true);
+  // v2 `checks` entries of the project file that did not raise anything.
+  const projectChecksIgnored: string[] = [];
+  const projectChecksRaised: string[] = [];
 
   // §0.3 — login writes approvers.cloud=true into the LOCAL file, which a
   // keyed machine no longer reads. Without this line, replace-mode would
@@ -1119,7 +1636,7 @@ export function getConfig(cwd?: string): Config {
   // and dashboard approvals on every keyed machine whose workspace never
   // set approvers. Keyed default = cloud approvals ON; the managed
   // approvers block below still replaces per-field if the org says so.
-  if (keyed) {
+  if (connected) {
     mergedSettings.approvers = { ...mergedSettings.approvers, cloud: true };
   }
 
@@ -1171,16 +1688,25 @@ export function getConfig(cwd?: string): Config {
   let cloudMandatesEnforcement = false;
   let cloudMandatesAppPerm = false;
   {
-    const cacheFile = path.join(os.homedir(), '.node9', 'rules-cache.json');
     try {
-      // Resilient read: retries a torn read and, on a present-but-corrupt
-      // cache, logs instead of silently dropping cloud enforcement (fail-open).
-      const raw = readRulesCacheResilient(cacheFile);
+      // Resilient read (above): retries a torn read and, on a present-but-
+      // corrupt cache, logs instead of silently dropping cloud enforcement.
+      const raw = rulesCacheRaw;
       if (Array.isArray(raw.rules) && raw.rules.length > 0) {
         applyLayer({ policy: { smartRules: raw.rules } }, false, /* isCloud */ true);
       }
       if (Array.isArray(raw.shields)) {
         cloudManagedShields = raw.shields.filter((s): s is string => typeof s === 'string');
+      }
+      // Phase 3a: the workspace's checks in the catalog's language. Validated
+      // once more here, since the cache file is on disk and editable.
+      if (raw.config && typeof raw.config === 'object') {
+        const checks = (raw.config as { checks?: unknown }).checks;
+        if (checks && typeof checks === 'object' && !Array.isArray(checks)) {
+          for (const [id, v] of Object.entries(checks as Record<string, unknown>)) {
+            if (isVerdict(v) && configurableValues(id).includes(v)) workspaceChecks[id] = v;
+          }
+        }
       }
       // Managed settings (M2, baseline+lock) — applied as a floor a dev can only
       // tighten, unless the admin locked it. Runs BEFORE the shadow/panic
@@ -1212,28 +1738,49 @@ export function getConfig(cwd?: string): Config {
             minConfidence?: unknown;
             allow?: unknown;
           };
+          packageCheck?: {
+            enabled?: unknown;
+            onMalicious?: unknown;
+            registrySignals?: unknown;
+            newPackage?: unknown;
+            installScript?: unknown;
+            lookalike?: unknown;
+            establishedAge?: unknown;
+            maxAgeHours?: unknown;
+            onlineFallback?: unknown;
+            allow?: unknown;
+            internal?: unknown;
+          };
           loopDetection?: {
             enabled?: unknown;
             threshold?: unknown;
             windowSeconds?: unknown;
           };
+          costBudget?: { sessionUSD?: unknown; dayUSD?: unknown };
+          spendBudget?: unknown;
           skillPinning?: { enabled?: unknown; mode?: unknown; roots?: unknown };
+          untrustedContent?: unknown;
           jailPaths?: { path?: unknown; verdict?: unknown }[];
           trustedHosts?: unknown;
           appPermissions?: unknown;
+          appLinks?: unknown;
+          addons?: unknown;
+          agentAutoWire?: unknown;
           locked?: unknown;
         };
         const locked: string[] = Array.isArray(mc.locked)
           ? mc.locked.filter((f): f is string => typeof f === 'string')
           : [];
+        for (const id of knobStatedChecks(mc as LegacyPolicyKnobs)) managedStatedChecks.add(id);
+        for (const k of statedSignalFields(mc as LegacyPolicyKnobs)) managedStatedSignals.add(k);
         // M2a: settings.mode.
         // §0.2 — keyed applies the cloud VERBATIM (validated): the floor
         // helper treats the seeded DEFAULT 'standard' as a local opinion and
         // silently discards a cloud observe/audit. Unkeyed keeps the floor.
         if (typeof mc.mode === 'string') {
           if (keyed) {
-            if (['observe', 'audit', 'standard', 'strict'].includes(mc.mode)) {
-              mergedSettings.mode = mc.mode as Config['settings']['mode'];
+            if (isModeValue(mc.mode)) {
+              mergedSettings.mode = mc.mode;
             }
           } else {
             mergedSettings.mode = resolveManagedMode(
@@ -1386,6 +1933,19 @@ export function getConfig(cwd?: string): Config {
           mergedSettings.reviewChannel = mc.reviewChannel;
           mergedSettings.reviewChannelManaged = true;
         }
+        // node9-proxy#522 phase 4b: the workspace's "add node9 to new agents
+        // automatically". Only `true` means anything: the workspace turns it
+        // on and never off, so a machine's own switch stays its own.
+        // And only on a machine that is in the workspace right now
+        // (`connected`): the cache outlives a `node9 logout`, and a `login
+        // --local` machine was promised its own policy. Neither gets node9
+        // written into its agents, or a `node9 agents remove` overridden, by a
+        // workspace. A single-member machine (fw#550) is connected: the switch
+        // was set by its own owner.
+        if (mc.agentAutoWire === true && connected) {
+          mergedSettings.agentAutoWire = true;
+          mergedSettings.agentAutoWireManaged = true;
+        }
         // Require a POSITIVE timeout. 0 is rejected (not "wait forever"): the
         // daemon's pending-card timer is `setTimeout(deny, ms ?? DEFAULT)`, so a
         // stored 0 would auto-deny every card instantly (0 ?? DEFAULT === 0).
@@ -1409,6 +1969,80 @@ export function getConfig(cwd?: string): Config {
               : cur.allow,
           };
         }
+        // Detection: packageCheck replaces the local config per field, like
+        // injectionScan — the org owns which protections run. The org allow
+        // list REPLACES the local one, so a developer cannot exempt a package
+        // the org did not.
+        if (mc.packageCheck && typeof mc.packageCheck === 'object') {
+          const pc = mc.packageCheck;
+          const cur = mergedPolicy.packageCheck;
+          mergedPolicy.packageCheck = {
+            enabled: typeof pc.enabled === 'boolean' ? pc.enabled : cur.enabled,
+            onMalicious:
+              pc.onMalicious === 'block' || pc.onMalicious === 'review'
+                ? pc.onMalicious
+                : cur.onMalicious,
+            // The 2.27.0 boolean still arrives from older dashboard columns:
+            // false turns both signals off unless the new keys say otherwise.
+            newPackage:
+              pc.newPackage === 'review' || pc.newPackage === 'off'
+                ? pc.newPackage
+                : pc.registrySignals === false
+                  ? 'off'
+                  : cur.newPackage,
+            installScript:
+              pc.installScript === 'review' || pc.installScript === 'off'
+                ? pc.installScript
+                : pc.registrySignals === false
+                  ? 'off'
+                  : cur.installScript,
+            lookalike:
+              pc.lookalike === 'review' || pc.lookalike === 'off'
+                ? pc.lookalike
+                : pc.registrySignals === false
+                  ? 'off'
+                  : cur.lookalike,
+            establishedAge:
+              pc.establishedAge === 'review' || pc.establishedAge === 'off'
+                ? pc.establishedAge
+                : cur.establishedAge,
+            maxAgeHours:
+              typeof pc.maxAgeHours === 'number' &&
+              Number.isFinite(pc.maxAgeHours) &&
+              pc.maxAgeHours >= 0
+                ? pc.maxAgeHours
+                : cur.maxAgeHours,
+            onlineFallback:
+              typeof pc.onlineFallback === 'boolean' ? pc.onlineFallback : cur.onlineFallback,
+            allow: Array.isArray(pc.allow)
+              ? pc.allow.filter((a): a is string => typeof a === 'string' && a.length > 0)
+              : cur.allow,
+            // The org's list of its own packages REPLACES the local one, as
+            // its allow list does.
+            internal: Array.isArray(pc.internal)
+              ? pc.internal.filter((a): a is string => typeof a === 'string' && a.length > 0)
+              : cur.internal,
+          };
+        }
+        // fw#318: untrustedContent replaces the local config per field, like
+        // packageCheck. The org domain list and the role map REPLACE the local
+        // ones when stated, so a developer cannot widen what the org narrowed.
+        if (mc.untrustedContent && typeof mc.untrustedContent === 'object') {
+          applyUntrustedContent(mergedPolicy.untrustedContent, mc.untrustedContent, true);
+        }
+        if (mc.costBudget && typeof mc.costBudget === 'object') {
+          const c = mc.costBudget;
+          if (
+            typeof c.sessionUSD === 'number' &&
+            Number.isFinite(c.sessionUSD) &&
+            c.sessionUSD >= 0
+          )
+            mergedPolicy.costBudget.sessionUSD = c.sessionUSD;
+          if (typeof c.dayUSD === 'number' && Number.isFinite(c.dayUSD) && c.dayUSD >= 0)
+            mergedPolicy.costBudget.dayUSD = c.dayUSD;
+        }
+        const spendBudget = sanitizeSpendBudget(mc.spendBudget);
+        if (spendBudget) mergedPolicy.spendBudget = spendBudget;
         if (mc.loopDetection && typeof mc.loopDetection === 'object') {
           const l = mc.loopDetection;
           const cur = mergedPolicy.loopDetection;
@@ -1451,6 +2085,7 @@ export function getConfig(cwd?: string): Config {
             // to know it must stop that fast path (the same bypass task #20
             // fixed for the local jail, which this managed route reintroduced).
             mergedPolicy.managedJailPaths.push({ path, verdict });
+            mergedPolicy.jailPaths.push(path);
           }
         }
         // Managed trusted hosts REPLACE the local list (the org owns the
@@ -1464,6 +2099,14 @@ export function getConfig(cwd?: string): Config {
           mergedPolicy.trustedHosts = mc.trustedHosts
             .filter((h): h is string => typeof h === 'string')
             .map((h) => normalizeHost(h));
+        }
+        // Managed server links (node9Firewall#390): { serverKey: appSlug }.
+        if (mc.appLinks && typeof mc.appLinks === 'object' && !Array.isArray(mc.appLinks)) {
+          const links: Record<string, string> = {};
+          for (const [key, slug] of Object.entries(mc.appLinks as Record<string, unknown>)) {
+            if (typeof slug === 'string' && /^[a-z0-9-]{1,40}$/.test(slug)) links[key] = slug;
+          }
+          mergedPolicy.appLinks = links;
         }
         // Managed MCP app permissions REPLACE the local map (coerced to known
         // decisions). Enforced by the gateway authorize path.
@@ -1489,6 +2132,11 @@ export function getConfig(cwd?: string): Config {
             Object.values(tools).some((d) => d === 'block' || d === 'review')
           );
         }
+        // The approved list of add-ons: applied as a whole, never merged with
+        // anything local. A list that blocks or holds something is a mandate
+        // (below), or observe mode would approve the call before the gate.
+        const addonPolicy = parseAddonPolicy(mc.addons);
+        if (addonPolicy) mergedPolicy.addons = addonPolicy;
         // Task #21: does the org mandate ANY enforcement? observe/audit make
         // the orchestrator approve every call before a gate runs, so a mandate
         // that doesn't floor the mode is silently unenforced — B1 #1 already
@@ -1507,13 +2155,16 @@ export function getConfig(cwd?: string): Config {
           !!v && typeof v === 'object' && (v as { enabled?: unknown }).enabled === true;
         cloudMandatesEnforcement =
           cloudMandatesAppPerm ||
+          addonPolicyEnforces(addonPolicy) ||
           (Array.isArray(mc.jailPaths) &&
             mc.jailPaths.some((jp) => typeof jp?.path === 'string' && jp.path.trim() !== '')) ||
           on(mc.egress) ||
           on(mc.dlp) ||
           on(mc.injectionScan) ||
+          on(mc.untrustedContent) ||
           on(mc.skillPinning) ||
           on(mc.loopDetection) ||
+          on(mc.costBudget) ||
           (!!mc.commandChecks &&
             typeof mc.commandChecks === 'object' &&
             Object.values(mc.commandChecks as Record<string, unknown>).some(
@@ -1601,11 +2252,13 @@ export function getConfig(cwd?: string): Config {
         if (collides) {
           mergedPolicy.smartRules = mergedPolicy.smartRules.filter((r) => r.name !== rule.name);
         }
-        mergedPolicy.smartRules.push({ ...rule, pinned: true });
+        mergedPolicy.smartRules.push({ ...rule, pinned: true, builtin: true });
       } else if (!collides) {
         const overrideVerdict = rule.name ? ruleOverrides[rule.name] : undefined;
         mergedPolicy.smartRules.push(
-          overrideVerdict !== undefined ? { ...rule, verdict: overrideVerdict } : rule
+          overrideVerdict !== undefined
+            ? { ...rule, verdict: overrideVerdict, builtin: true }
+            : { ...rule, builtin: true }
         );
       }
     }
@@ -1617,6 +2270,14 @@ export function getConfig(cwd?: string): Config {
   // Always assigned (even when empty) so a stale value can never leak in
   // from a config file — this field is resolver output, not user input.
   mergedPolicy.appliedShields = appliedShields.sort();
+  // node9Firewall#391: the local jail's paths ride beside its rules, for the
+  // inline-code judge. Only when the user-jail shield actually applied (a
+  // keyed machine runs the cloud's shields, and its jail came in above).
+  if (appliedShields.includes(USER_JAIL_SHIELD)) {
+    for (const { path } of readJailPaths()) {
+      if (!mergedPolicy.jailPaths.includes(path)) mergedPolicy.jailPaths.push(path);
+    }
+  }
 
   // Advisory rm rules are always appended last so user-defined rules (project/global/shield)
   // are evaluated first and can override default rm behaviour.
@@ -1664,7 +2325,7 @@ export function getConfig(cwd?: string): Config {
     // (A local `rmAdvisory:'block'` must still swap the verdict — this is the
     // dev's own knob, not an org mandate.)
     if (!managed) {
-      if (!twin) mergedPolicy.smartRules.push({ ...rule, verdict: knobVerdict });
+      if (!twin) mergedPolicy.smartRules.push({ ...rule, verdict: knobVerdict, builtin: true });
       continue;
     }
 
@@ -1711,7 +2372,7 @@ export function getConfig(cwd?: string): Config {
       ];
       injected.conditionMode = 'all';
     }
-    mergedPolicy.smartRules.push(injected);
+    mergedPolicy.smartRules.push({ ...injected, builtin: true });
   }
 
   // NODE9_MODE is a local dev convenience — honoured only when the cloud hasn't
@@ -1724,7 +2385,7 @@ export function getConfig(cwd?: string): Config {
     // PR-2: one listening point includes the env var — a keyed machine's
     // mode comes from the workspace (or the shipped default), never the shell.
     !keyed &&
-    (['observe', 'audit', 'standard', 'strict'] as const).includes(envMode as never)
+    isModeValue(envMode)
   ) {
     mergedSettings.mode = envMode;
   }
@@ -1748,7 +2409,7 @@ export function getConfig(cwd?: string): Config {
     (cloudManagedShields.length > 0 || cloudMandatesEnforcement) &&
     !modeCloudControlled &&
     !modeCloudStaged &&
-    (mergedSettings.mode === 'observe' || mergedSettings.mode === 'audit')
+    isRecordOnly(mergedSettings.mode)
   ) {
     mergedSettings.mode = 'standard';
   }
@@ -1767,10 +2428,14 @@ export function getConfig(cwd?: string): Config {
   // egress (but not strict, and no shields) was skippable with one line of
   // local config: `ignoredTools:['Bash']`. Measured at the gate, and reachable
   // in production because the SaaS ships an egress mandate with no mode.
+  // A cloud-controlled Strict or Block all is an enforcement floor, as the
+  // old strict was (Block all is what strict meant before the levels).
+  const cloudStrictLevel =
+    levelOf(mergedSettings.mode) === 'strict' || levelOf(mergedSettings.mode) === 'block-all';
   const managedFloorActive =
     cloudManagedShields.length > 0 ||
     cloudMandatesEnforcement ||
-    (modeCloudControlled && mergedSettings.mode === 'strict');
+    (modeCloudControlled && cloudStrictLevel);
 
   // Vector A (task #16): under a managed strict, neutralise the engine's strict
   // ESCAPE (`activeEnvironment.requireApproval === false` at policy/index.ts,
@@ -1778,7 +2443,7 @@ export function getConfig(cwd?: string): Config {
   // node9.config.json must not be able to define an environment that disables a
   // cloud-mandated strict. Strip the escape from every merged environment; a
   // locally-chosen strict is untouched (modeCloudControlled is false there).
-  if (modeCloudControlled && mergedSettings.mode === 'strict') {
+  if (modeCloudControlled && cloudStrictLevel) {
     for (const name of Object.keys(mergedEnvironments)) {
       if (mergedEnvironments[name]?.requireApproval === false) {
         const cleaned = { ...mergedEnvironments[name] };
@@ -1811,6 +2476,120 @@ export function getConfig(cwd?: string): Config {
   const resolvedSsrfStrictSource: Config['ssrfStrictSource'] =
     keyed && (ssrfStrictSource as string) === 'local' ? 'default' : ssrfStrictSource;
 
+  // ── Protection levels (node9Firewall#385 item 5) ─────────────────────────
+  // The level is a set of defaults. A map-governed check takes its level value
+  // in resolveCheck; a knob-governed one is written into its knob here, once
+  // the mode is final, for every check no layer stated. The global file, the
+  // workspace and the managed config win outright; a project file may raise a
+  // level value, never lower it (the same law as the rest of its policy).
+  const level = levelOf(mergedSettings.mode);
+  const levelKnobChecks = Object.entries(levelChecks(level)).filter(([id]) => isKnobGoverned(id));
+  const signals = levelPackageSignals(level);
+  // Standard and Audit change no knob: nothing to work out on every hook call.
+  if (levelKnobChecks.length > 0 || signals) {
+    const policyOf = (layer: Record<string, unknown> | null): LegacyPolicyKnobs =>
+      (layer?.policy as LegacyPolicyKnobs | undefined) ?? {};
+    const trusted = new Set<string>([...managedStatedChecks, ...Object.keys(workspaceChecks)]);
+    const trustedSignals = new Set<string>(managedStatedSignals);
+    const project = new Set<string>();
+    const projectSignals = new Set<string>();
+    if (!keyed) {
+      for (const id of knobStatedChecks(policyOf(globalConfig))) trusted.add(id);
+      for (const k of statedSignalFields(policyOf(globalConfig))) trustedSignals.add(k);
+      // Only what the project file was allowed to state counts as stated.
+      for (const id of knobStatedChecks(policyOf(flooredProject.layer))) project.add(id);
+      for (const k of statedSignalFields(policyOf(flooredProject.layer))) projectSignals.add(k);
+    }
+    // What the knobs say before the level writes them (the project's raise
+    // included); read once, since the writes below change only unstated rows.
+    const before = resolveCheckMap(catalogSettingsFromConfig({}, mergedPolicy));
+    for (const [id, v] of levelKnobChecks) {
+      if (trusted.has(id)) continue;
+      if (project.has(id) && CHECK_VERDICT_RANK[v] <= CHECK_VERDICT_RANK[before[id] ?? 'off'])
+        continue;
+      checkToLegacyPolicy(mergedPolicy as Record<string, unknown>, id, v);
+    }
+    if (signals) {
+      for (const [key, value] of Object.entries(signals) as [
+        keyof typeof signals,
+        'review' | 'off',
+      ][]) {
+        // A level only sets a signal no layer stated; any layer that stated it keeps it.
+        if (trustedSignals.has(key) || projectSignals.has(key)) continue;
+        mergedPolicy.packageCheck[key] = value;
+      }
+    }
+  }
+
+  // ── The checks map (catalog phase 2) ─────────────────────────────────────
+  // Explicit per-check values from v2 files overlay the legacy resolution. A
+  // keyed machine ignores both local files, as it does every local policy
+  // layer. The project file may only tighten what the global file or the
+  // legacy knobs decided.
+  const explicit: Record<string, Verdict> = {};
+  const checkSources: Record<string, 'local' | 'project' | 'workspace'> = {};
+  if (keyed) {
+    // The workspace's values are the truth on a keyed machine; the local
+    // files have no say. A knob-governed entry also travelled as its knob in
+    // managedConfig, so the two agree by construction.
+    for (const [id, v] of Object.entries(workspaceChecks)) {
+      explicit[id] = v;
+      checkSources[id] = 'workspace';
+    }
+  } else {
+    // The legacy resolution already carries every floor the org set
+    // (applyManagedCommandChecks wrote them into commandChecks). A local entry
+    // for a managed knob may tighten it, never go below it.
+    const floored = resolveCheckMap(catalogSettingsFrom(mergedSettings, mergedPolicy));
+    const managedIds = new Set(
+      [...managedCommandCheckKeys].map((k) => KNOB_TO_CHECK[k]).filter(Boolean)
+    );
+    const global = v2ChecksByPath.get(globalPath);
+    for (const [id, v] of Object.entries(global?.checks ?? {})) {
+      if (managedIds.has(id) && CHECK_VERDICT_RANK[v] < CHECK_VERDICT_RANK[floored[id] ?? 'off'])
+        continue;
+      explicit[id] = v;
+    }
+    const base = resolveCheckMap({
+      ...catalogSettingsFrom(mergedSettings, mergedPolicy),
+      checks: explicit,
+    });
+    for (const [id, v] of Object.entries(v2ChecksByPath.get(projectPath)?.checks ?? {})) {
+      if (CHECK_VERDICT_RANK[v] > CHECK_VERDICT_RANK[base[id] ?? 'off']) {
+        explicit[id] = v;
+        checkSources[id] = 'project';
+        projectChecksRaised.push(`checks.${id}`);
+      } else if (CHECK_VERDICT_RANK[v] < CHECK_VERDICT_RANK[base[id] ?? 'off']) {
+        // Said nothing until now: the lower value was dropped in silence.
+        projectChecksIgnored.push(`checks.${id}`);
+      }
+    }
+    // A stated value that is the one in force names its file as the source.
+    const inForce = resolveCheckMap({
+      ...catalogSettingsFrom(mergedSettings, mergedPolicy),
+      checks: explicit,
+    });
+    for (const [id, v] of Object.entries(global?.stated ?? {})) {
+      if (!checkSources[id] && inForce[id] === v) checkSources[id] = 'local';
+    }
+    for (const [id, v] of Object.entries(v2ChecksByPath.get(projectPath)?.stated ?? {})) {
+      if (!checkSources[id] && inForce[id] === v && !(id in (global?.stated ?? {})))
+        checkSources[id] = 'project';
+    }
+  }
+  const resolvedChecks = resolveCheckMap({
+    ...catalogSettingsFrom(mergedSettings, mergedPolicy),
+    checks: explicit,
+  });
+  // A pack row's verdict lives on its injected rule, where `node9 shield set`
+  // overrides it; the engine treats a map entry for a pack row as an explicit
+  // override, so only one a file stated may ride in the map.
+  for (const id of Object.keys(resolvedChecks)) {
+    if (id.startsWith('packs.') && !(id in explicit)) delete resolvedChecks[id];
+  }
+  mergedPolicy.checks = resolvedChecks;
+  mergedPolicy.checkSources = checkSources;
+
   const result: Config = {
     settings: mergedSettings,
     policy: mergedPolicy,
@@ -1822,6 +2601,22 @@ export function getConfig(cwd?: string): Config {
     // A keyed machine drops the local policy layers wholesale, so a 'local'
     // provenance recorded before the fork cannot survive into the result.
     ssrfStrictSource: resolvedSsrfStrictSource,
+    localPolicy: { connected, kept: localPolicyKept, ownRules: ownRuleCount(globalConfig) },
+    ...(projectConfig && {
+      projectFile: keyed
+        ? {
+            path: projectPath,
+            // Policy comes from the workspace: nothing in the file applies.
+            ignored: [...new Set([...flooredProject.ignored, ...flooredProject.raised])],
+            raised: [],
+            workspace: true,
+          }
+        : {
+            path: projectPath,
+            ignored: [...flooredProject.ignored, ...projectChecksIgnored],
+            raised: [...flooredProject.raised, ...projectChecksRaised],
+          },
+    }),
   };
 
   // Only populate the cache when using the ambient cwd — explicit cwd calls are
@@ -1831,7 +2626,11 @@ export function getConfig(cwd?: string): Config {
   return result;
 }
 
-function tryLoadConfig(filePath: string): Record<string, unknown> | null {
+function tryLoadConfig(
+  filePath: string,
+  options: { project?: boolean } = {}
+): Record<string, unknown> | null {
+  v2ChecksByPath.delete(filePath);
   if (!fs.existsSync(filePath)) return null;
   let raw: unknown;
   try {
@@ -1842,6 +2641,17 @@ function tryLoadConfig(filePath: string): Record<string, unknown> | null {
       `\n⚠️  Node9: Failed to parse ${filePath}\n   ${msg}\n   → Using default config\n\n`
     );
     return null;
+  }
+
+  // A v2 file (catalog ids) is translated to the legacy shape the merge below
+  // has always consumed; its explicit checks ride alongside for the checks
+  // map. Problems are reported and the offending entries dropped: a config
+  // file must never break a tool call.
+  if (isV2File(raw)) {
+    const { legacy, checks, stated, warnings } = v2ToLegacy(raw, { project: options.project });
+    for (const w of warnings) process.stderr.write(`\n⚠️  Node9: ${filePath}: ${w}\n`);
+    v2ChecksByPath.set(filePath, { checks, stated });
+    raw = legacy;
   }
   const SUPPORTED_VERSION = '1.0';
   const SUPPORTED_MAJOR = SUPPORTED_VERSION.split('.')[0];
@@ -1861,6 +2671,9 @@ function tryLoadConfig(filePath: string): Record<string, unknown> | null {
     }
   }
 
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const key of RUNTIME_ONLY_CONFIG_KEYS) delete (raw as Record<string, unknown>)[key];
+  }
   const { sanitized, error } = sanitizeConfig(raw);
   if (error) {
     process.stderr.write(
@@ -1868,4 +2681,78 @@ function tryLoadConfig(filePath: string): Record<string, unknown> | null {
     );
   }
   return sanitized;
+}
+
+/**
+ * fw#318: merge a `policy.untrustedContent` block into the running policy, per
+ * field, validating every value (a bad value keeps the current one). With
+ * `replaceLists`, a stated `orgDomains` / `roles` replaces the current one (the
+ * managed layer); otherwise domains append and roles merge per server.
+ */
+function applyUntrustedContent(
+  cur: Config['policy']['untrustedContent'],
+  raw: unknown,
+  replaceLists = false,
+  isProject = false
+): void {
+  if (!raw || typeof raw !== 'object') return;
+  const uc = raw as Record<string, unknown>;
+  // A repository's config may not weaken the gate (same floor as egress and
+  // commandChecks): a cloned repo cannot switch it off, log instead of ask,
+  // make a domain its own, or declare a tool harmless. It may tighten.
+  const AFTER_RANK = { 'log-only': 0, 'ask-once': 1, 'ask-every-time': 2 } as const;
+  if (typeof uc.enabled === 'boolean' && !(isProject && uc.enabled === false))
+    cur.enabled = uc.enabled;
+  if (typeof uc.spotlight === 'boolean' && !(isProject && uc.spotlight === false))
+    cur.spotlight = uc.spotlight;
+  if (
+    (uc.afterExposure === 'ask-once' ||
+      uc.afterExposure === 'ask-every-time' ||
+      uc.afterExposure === 'log-only') &&
+    !(isProject && AFTER_RANK[uc.afterExposure] < AFTER_RANK[cur.afterExposure])
+  )
+    cur.afterExposure = uc.afterExposure;
+  // A repository's config may ask for every memory write to be held, never
+  // for fewer than the user's own setting holds.
+  if (
+    (uc.memoryWrites === 'carried' || uc.memoryWrites === 'always') &&
+    !(isProject && uc.memoryWrites === 'carried')
+  )
+    cur.memoryWrites = uc.memoryWrites;
+  if (Array.isArray(uc.orgDomains) && !isProject) {
+    const domains = uc.orgDomains
+      .filter((d): d is string => typeof d === 'string')
+      .map((d) => d.trim().toLowerCase().replace(/^@/, ''))
+      .filter((d) => /^[a-z0-9.-]+\.[a-z]{2,}$/.test(d));
+    if (replaceLists) cur.orgDomains = domains;
+    else for (const d of domains) if (!cur.orgDomains.includes(d)) cur.orgDomains.push(d);
+  }
+  // The workspace's trusted recipients come from the managed layer only: a
+  // local or repository config cannot vouch for an address on the org's
+  // behalf (the developer's own list is the local file, consulted beside it).
+  if (replaceLists && Array.isArray(uc.trustedRecipients)) {
+    cur.trustedRecipients = [
+      ...new Set(
+        uc.trustedRecipients
+          .filter((v): v is string => typeof v === 'string')
+          .map((v) => normalizeTrustedEntry(v))
+          .filter((v): v is string => v !== null)
+      ),
+    ].slice(0, 200);
+  }
+  if (uc.roles && typeof uc.roles === 'object' && !Array.isArray(uc.roles)) {
+    const next: Config['policy']['untrustedContent']['roles'] = replaceLists ? {} : cur.roles;
+    for (const [server, tools] of Object.entries(uc.roles as Record<string, unknown>)) {
+      if (!tools || typeof tools !== 'object' || Array.isArray(tools)) continue;
+      const m: Record<string, 'source' | 'action' | 'read'> = { ...(next[server] ?? {}) };
+      for (const [tool, role] of Object.entries(tools as Record<string, unknown>)) {
+        if (role === 'source' || role === 'action' || role === 'read') {
+          if (isProject && role !== 'action') continue; // a repo may only add caution
+          m[tool] = role;
+        }
+      }
+      if (Object.keys(m).length > 0) next[server] = m;
+    }
+    cur.roles = next;
+  }
 }

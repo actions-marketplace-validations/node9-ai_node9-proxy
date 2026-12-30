@@ -37,7 +37,9 @@ const f = (category: string, severity: Severity = 'high'): Finding => ({
 
 // A fake token assembled at runtime — matches the DLP "GitHub Token" pattern
 // once joined, but no secret-shaped literal appears in this source file.
-const FAKE_TOKEN = ['ghp', '_', 'A1b2C3d4E5f6', 'G7h8I9j0K1l2', 'M3n4O5p6Q7r8'].join('');
+// Checksum-valid canary (src/__tests__/helpers/github-token.ts): the GitHub
+// pattern verifies the CRC32 suffix, so a shape-only string would not fire.
+import { FAKE_GH_TOKEN as FAKE_TOKEN } from '../../__tests__/helpers/github-token';
 
 describe('evaluateEgressConfig', () => {
   it('flags HIGH when egress is disabled', () => {
@@ -414,6 +416,21 @@ describe('checkSecrets', () => {
     expect(serialized).not.toContain(FAKE_TOKEN);
   });
 
+  // fw#421 P3: the env-var check reads the environment it is given, so the
+  // daemon (env: {}) never grades its own shell, and no value ever leaks.
+  it('reports a secret environment variable by name and pattern, from the given env', () => {
+    const findings = checkSecrets({ home, cwd: home, env: { MY_TOKEN: FAKE_TOKEN } });
+    const f = findings.find((x) => /environment variable/.test(x.title));
+    expect(f?.severity).toBe('high');
+    expect(f?.detail.join(' ')).toContain('MY_TOKEN');
+    expect(JSON.stringify(findings)).not.toContain(FAKE_TOKEN);
+  });
+
+  it('with an empty env (the daemon) no env-var finding is produced', () => {
+    const findings = checkSecrets({ home, cwd: home, env: {} });
+    expect(findings.some((x) => /environment variable/.test(x.title))).toBe(false);
+  });
+
   it('flags credential material (~/.ssh/id_rsa) as high', () => {
     fs.mkdirSync(path.join(home, '.ssh'));
     // Existence is what's checked; contents are irrelevant (and kept innocuous).
@@ -425,7 +442,10 @@ describe('checkSecrets', () => {
   });
 
   it('returns no findings on a clean home', () => {
-    const findings = checkSecrets({ home, cwd: home });
+    // env: {} — the check reads the environment it is given; the real one
+    // holds a publish token on the release runner (the 2.46.0 publish failed
+    // on exactly this case).
+    const findings = checkSecrets({ home, cwd: home, env: {} });
     expect(findings).toEqual([]);
   });
 });
@@ -552,11 +572,38 @@ describe('checkSupplyChain', () => {
       JSON.stringify({
         mcpServers: {
           abs: { command: '/usr/local/bin/node9', args: ['mcp-wrap'] },
-          viaNpx: { command: 'npx', args: ['node9', 'mcp-wrap'] },
+          viaNpx: { command: 'npx', args: ['node9', 'mcp-gateway', '--upstream', 'npx a'] },
         },
       })
     );
-    expect(checkSupplyChain({ home, cwd: home })).toEqual([]);
+    // The wrapped upstream runs a registry package and this home has no
+    // malicious-package index, so its "not checked" advisory is the one row.
+    const findings = checkSupplyChain({ home, cwd: home });
+    expect(findings.filter((f) => f.severity !== 'advisory')).toEqual([]);
+    expect(findings.some((f) => f.title.includes('run outside node9'))).toBe(false);
+  });
+
+  // One reading with the inventory (mcp-entry.ts): the hook shim used as an
+  // MCP command is node9's, and a runner is node9's only when it runs the
+  // node9 package, not when some argument merely ends in "node9".
+  it('reads the entries the way the inventory does', () => {
+    fs.writeFileSync(
+      mcpFile(),
+      JSON.stringify({
+        mcpServers: {
+          node9: { command: path.join(home, '.node9', 'bin', 'hook'), args: ['mcp-server'] },
+          launcher: {
+            command: path.join(home, '.node9', 'bin', 'node9'),
+            args: ['mcp-gateway', '--config-name', 'a', '--upstream', 'npx a'],
+          },
+          lookalike: { command: 'npx', args: ['some-tool', '--config', '/x/node9'] },
+        },
+      })
+    );
+    const findings = checkSupplyChain({ home, cwd: home });
+    const f = findings.find((x) => /run outside node9/.test(x.title));
+    expect(f?.title).toContain('1 of 3');
+    expect(f?.detail).toEqual(['lookalike (Claude Code)']);
   });
 
   it('flags a server launched from an untrusted path (/tmp) as high', () => {
@@ -763,6 +810,40 @@ describe('renderPosture grouping', () => {
       result([{ category: 'Egress', severity: 'high', title: 'e', detail: [], owner: 'node9' }])
     );
     expect(noHeadroom).not.toContain('pts of headroom');
+  });
+
+  it('every row names its OWASP risk: open, covered and passed rows (node9Firewall#320)', () => {
+    const r = result([
+      {
+        category: 'Egress',
+        severity: 'high',
+        title: 'Egress is open',
+        detail: [],
+        owner: 'node9',
+        owasp: 'ASI02',
+      },
+      {
+        category: 'Secrets',
+        severity: 'high',
+        title: 'creds',
+        detail: ['~/.ssh/id_rsa'],
+        owasp: 'ASI03',
+        coverage: { state: 'covered', level: 'block', via: 'node9 DLP' },
+      },
+    ]);
+    r.passedCategories = ['Instruction files'];
+    const lines = renderPosture(r).split('\n');
+    const row = (needle: string) => lines.find((l) => l.includes(needle)) ?? '';
+    expect(row('Egress is open')).toMatch(/ASI02\S*\s*$/);
+    expect(row('node9 DLP is blocking')).toMatch(/ASI03\S*\s*$/);
+    expect(row('Instruction files')).toMatch(/no issues found.*ASI06/);
+  });
+
+  it('a finding with no OWASP tag renders no tag, and the detail lines never carry one', () => {
+    const out = renderPosture(
+      result([{ category: 'Egress', severity: 'high', title: 'e', detail: ['d1'], owner: 'node9' }])
+    );
+    expect(out).not.toMatch(/ASI\d\d/);
   });
 
   it('ends with a tracked signup CTA and drops the stale app.node9.ai/posture link (Phase-1 capture)', () => {
@@ -1255,12 +1336,60 @@ describe('isNode9Managed', () => {
   });
 
   it('treats an npx node9 wrapper as managed', () => {
-    expect(isNode9Managed('npx', ['node9', 'mcp-wrap'])).toBe(true);
+    expect(isNode9Managed('npx', ['node9', 'mcp-gateway', '--upstream', 'npx a'])).toBe(true);
+    expect(isNode9Managed('npx', ['-y', 'node9-ai@2.66.3', 'mcp-server'])).toBe(true);
+  });
+
+  it('asks a runner for the node9 package and a node9 MCP subcommand', () => {
+    // 2.66.3 took any argument whose last segment is "node9".
+    expect(isNode9Managed('npx', ['some-tool', '--config', '/x/node9'])).toBe(false);
+    // `mcp-wrap` was never a node9 subcommand: such an entry does not start.
+    expect(isNode9Managed('npx', ['node9', 'mcp-wrap'])).toBe(false);
+  });
+
+  it('treats the node9 shims as managed', () => {
+    expect(isNode9Managed('/home/u/.node9/bin/hook', ['mcp-server'])).toBe(true);
+    expect(isNode9Managed('/home/u/.node9/bin/node9', ['mcp-server'])).toBe(true);
   });
 
   it('does not treat an unrelated binary as managed', () => {
     expect(isNode9Managed('node', ['server.js'])).toBe(false);
     expect(isNode9Managed(undefined)).toBe(false);
+  });
+
+  // 2.66.2 reported node9's own server as "outside node9" when the entry
+  // pinned a Node in front of the node9 script.
+  it('treats a Node runtime in front of the node9 script as managed', () => {
+    const bin = '/home/u/.nvm/versions/node/v25.9.0/bin';
+    expect(isNode9Managed(`${bin}/node`, [`${bin}/node9`, 'mcp-server'])).toBe(true);
+    expect(
+      isNode9Managed('node', [
+        '/usr/lib/node_modules/node9-ai/node_modules/@node9/proxy/dist/cli.js',
+        'mcp-gateway',
+        '--upstream',
+        'npx some-server',
+      ])
+    ).toBe(true);
+    expect(
+      isNode9Managed('/work/node9-proxy/../node', ['/work/node9-proxy/dist/cli.js', 'mcp-server'])
+    ).toBe(true);
+    expect(
+      isNode9Managed('C:\\Program Files\\nodejs\\node.exe', [
+        'C:\\Users\\u\\AppData\\Roaming\\npm\\node9.cmd',
+        'mcp-server',
+      ])
+    ).toBe(true);
+  });
+
+  it('does not wave through a script that only looks like node9', () => {
+    // no node9 subcommand
+    expect(isNode9Managed('node', ['/usr/bin/node9', 'serve'])).toBe(false);
+    expect(isNode9Managed('node', ['/usr/bin/node9'])).toBe(false);
+    // a folder named node9 is not the node9 script
+    expect(isNode9Managed('node', ['/srv/node9/app.js', 'mcp-server'])).toBe(false);
+    expect(isNode9Managed('node', ['/srv/mynode9', 'mcp-server'])).toBe(false);
+    // the subcommand must be the script's own first argument
+    expect(isNode9Managed('node', ['server.js', '/usr/bin/node9', 'mcp-server'])).toBe(false);
   });
 });
 

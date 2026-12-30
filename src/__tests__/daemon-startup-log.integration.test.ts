@@ -87,14 +87,26 @@ const readLog = () => (fs.existsSync(startupLog()) ? fs.readFileSync(startupLog(
  * is already held by a real daemon on this machine — equally valid for the test,
  * which only needs "the port is occupied", not "occupied by us".
  */
-async function occupyDaemonPort(): Promise<void> {
+async function occupyDaemonPort(port = DAEMON_PORT): Promise<void> {
   await new Promise<void>((resolve) => {
     const s = net.createServer();
     s.once('error', () => resolve()); // already in use — precondition satisfied
-    s.listen(DAEMON_PORT, DAEMON_HOST, () => {
+    s.listen(port, DAEMON_HOST, () => {
       blocker = s;
       trackSockets(s);
       resolve();
+    });
+  });
+}
+
+/** A port nothing listens on right now. */
+async function freePort(): Promise<number> {
+  return await new Promise<number>((resolve, reject) => {
+    const s = net.createServer();
+    s.once('error', reject);
+    s.listen(0, DAEMON_HOST, () => {
+      const port = (s.address() as net.AddressInfo).port;
+      s.close(() => resolve(port));
     });
   });
 }
@@ -190,69 +202,80 @@ function crashPackage(condition = 'process.argv[2] === "daemon"'): string {
 
 describe('A4c — the daemon logs its own startup outcome', () => {
   itUnix('records port-in-use and exits 0 when another daemon owns the port', async () => {
-    await occupyDaemonPort();
+    // A port of its own, held by a plain socket that answers no /health probe.
+    // On the real port a developer's own daemon (a build with the fw#445 key)
+    // answers the probe with a proof for another HOME, and the start is then
+    // recorded as port-held-unverified: the test passed in CI and failed on any
+    // machine running a current daemon (2026-11-07).
+    const port = await freePort();
+    await occupyDaemonPort(port);
     // A pid file naming a process that is definitely alive (this test runner) puts
     // the daemon on the "another daemon owns it" branch deterministically, instead
     // of depending on whatever happens to be running on the machine.
     fs.writeFileSync(
       path.join(home, '.node9', 'daemon.pid'),
-      JSON.stringify({ pid: process.pid, port: DAEMON_PORT, internalToken: 'x' }),
+      JSON.stringify({ pid: process.pid, port, internalToken: 'x' }),
       'utf-8'
     );
 
-    const r = runDaemon();
+    // NODE9_DAEMON_PORT is read only under NODE9_TESTING.
+    const r = runDaemon(CLI, { NODE9_TESTING: '1', NODE9_DAEMON_PORT: String(port) });
     expect(r.error).toBeUndefined();
     expect(r.status).toBe(0); // losing a port race is benign, not a failure
     expect(readLog()).toMatch(/daemon-startup:port-in-use/);
   });
 });
 
-describe('A4c — an unidentifiable port holder is recorded as a FAILURE, not benign', () => {
-  itUnix('records orphan-unidentified when the pid cannot be recovered', async (ctx) => {
-    // The daemon answers /settings (so it is healthy) but neither `ss` nor `lsof`
-    // can name its pid, so NO pid file is written — and every pid-file-based
-    // command keeps reporting "not running" while each new start exits 0. Recording
-    // that as benign (an earlier design did) hides an unbounded silent loop.
-    await occupyDaemonPort();
-    if (blocker) {
-      // occupyDaemonPort's plain TCP socket cannot answer the daemon's
-      // fetch(/settings) probe, and that probe GATES the branch under test — a raw
-      // net.Server never emits 'request', so the daemon would retry forever. Swap
-      // in a real HTTP server that answers 200.
-      await new Promise<void>((r) => blocker!.close(() => r()));
-      blocker = null;
-    }
-    const healthy = http.createServer((_req, res) => res.writeHead(200).end('{}'));
-    const bound = await new Promise<boolean>((resolve) => {
-      healthy.once('error', () => resolve(false)); // a real daemon owns the port
-      healthy.listen(DAEMON_PORT, DAEMON_HOST, () => resolve(true));
-    });
-    if (!bound) {
-      // SKIP loudly rather than `return`: a bare return reports a green tick for a
-      // test that asserted nothing, which is worse than no test because it looks
-      // like coverage.
-      ctx.skip();
-      return;
-    }
-    blocker = healthy as unknown as net.Server; // afterEach closes it
-    trackSockets(blocker);
+describe('A4c — an unverified port holder is recorded as a FAILURE, not benign', () => {
+  itUnix(
+    'records port-held-unverified when the holder cannot prove the daemon key',
+    async (ctx) => {
+      // The holder answers HTTP (it looks healthy) but does not prove it holds
+      // this HOME's daemon key (fw#445), so it is never adopted and NO pid file is
+      // written. Recording that as benign would hide an unbounded loop: every
+      // pid-file-based command keeps reporting "not running" while each new
+      // start exits 0. node9Firewall#445 covers the adoption rules themselves on
+      // a port of its own (daemon-port-trust.integration.test.ts).
+      await occupyDaemonPort();
+      if (blocker) {
+        // occupyDaemonPort's plain TCP socket cannot answer the daemon's /health
+        // probe, and that probe GATES the branch under test. Swap in a real HTTP
+        // server that answers 200.
+        await new Promise<void>((r) => blocker!.close(() => r()));
+        blocker = null;
+      }
+      const healthy = http.createServer((_req, res) => res.writeHead(200).end('{}'));
+      const bound = await new Promise<boolean>((resolve) => {
+        healthy.once('error', () => resolve(false)); // a real daemon owns the port
+        healthy.listen(DAEMON_PORT, DAEMON_HOST, () => resolve(true));
+      });
+      if (!bound) {
+        // SKIP loudly rather than `return`: a bare return reports a green tick for a
+        // test that asserted nothing, which is worse than no test because it looks
+        // like coverage.
+        ctx.skip();
+        return;
+      }
+      blocker = healthy as unknown as net.Server; // afterEach closes it
+      trackSockets(blocker);
 
-    // Hide both pid-recovery tools so identification must fail.
-    const emptyBin = path.join(home, 'nobin');
-    fs.mkdirSync(emptyBin, { recursive: true });
-    const { code } = await runDaemonAsync({ PATH: emptyBin });
+      // The child must probe the port this process bound (NODE9_DAEMON_PORT is
+      // read only under NODE9_TESTING), so a run with a port of its own works too.
+      const { code } = await runDaemonAsync({
+        NODE9_TESTING: '1',
+        NODE9_DAEMON_PORT: String(DAEMON_PORT),
+      });
 
-    expect(code).toBe(0); // still a clean exit — it is not a crash
-    const state = JSON.parse(
-      fs.readFileSync(path.join(home, '.node9', 'daemon-startup-state.json'), 'utf-8')
-    );
-    expect(state.outcome).toBe('failed');
-    expect(state.kind).toBe('orphan-unidentified');
-    // …and the advice must not tell the user to kill a daemon we just proved healthy.
-    expect(state.detail).toMatch(/healthy daemon/);
-    expect(state.detail).not.toMatch(/stop it/);
-    expect(fs.existsSync(path.join(home, '.node9', 'daemon.pid'))).toBe(false);
-  });
+      expect(code).toBe(0); // still a clean exit — it is not a crash
+      const state = JSON.parse(
+        fs.readFileSync(path.join(home, '.node9', 'daemon-startup-state.json'), 'utf-8')
+      );
+      expect(state.outcome).toBe('failed');
+      expect(state.kind).toBe('port-held-unverified');
+      expect(state.detail).toMatch(/stop it/);
+      expect(fs.existsSync(path.join(home, '.node9', 'daemon.pid'))).toBe(false);
+    }
+  );
 });
 
 describe('F1 — `node9 daemon --background` is covered by the diagnostic', () => {

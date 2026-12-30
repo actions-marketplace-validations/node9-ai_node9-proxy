@@ -38,6 +38,9 @@ interface AuditLine {
   args?: Record<string, unknown>;
   testRun?: boolean;
   testResult?: 'pass' | 'fail';
+  decidedBy?: string;
+  channel?: string;
+  cardId?: string;
   dlpPattern?: string;
   dlpSample?: string;
   argsHash?: string;
@@ -220,6 +223,37 @@ describe('aggregateReportFromAudit', () => {
     // bucket, because shadow mode let the action through.
     expect(result.data.observeDlp).toBe(1);
     expect(result.data.loopHits).toBe(1);
+  });
+
+  // node9Firewall#536 (redirect design R5): node9 told the agent to write
+  // memory with Edit or Write. The row is a `deny`, and it is not a block.
+  it('counts a memory redirect on its own, in no block bucket', () => {
+    writeLog([
+      {
+        ts: '2026-05-10T10:00:00Z',
+        tool: 'Bash',
+        decision: 'deny',
+        checkedBy: 'memory-redirect',
+      },
+      {
+        ts: '2026-05-10T10:00:01Z',
+        tool: 'Bash',
+        decision: 'deny',
+        checkedBy: 'smart-rule-block',
+      },
+    ]);
+    const { data } = aggregateReportFromAudit('7d', makeOpts());
+    expect(data.memoryRedirects).toBe(1);
+    expect(data.hardBlocked).toBe(1);
+    expect(data.userDenied).toBe(0);
+    expect(data.total).toBe(2);
+  });
+
+  it('a report with no redirect has no such field', () => {
+    writeLog([
+      { ts: '2026-05-10T10:00:01Z', tool: 'Bash', decision: 'deny', checkedBy: 'smart-rule-block' },
+    ]);
+    expect('memoryRedirects' in aggregateReportFromAudit('7d', makeOpts()).data).toBe(false);
   });
 
   it('lists response-dlp entries separately and exposes lifetime count on unackedDlp', () => {
@@ -725,6 +759,87 @@ describe('aggregateReportFromAudit', () => {
       expect(result.data.hardBlocked).toBe(0);
     });
 
+    // Approval-card design: the hook and the daemon both write a row for one
+    // card. Before, a person's deny counted twice and a timeout counted as
+    // both a user deny (the daemon's row) and a timeout (the hook's).
+    it('counts a card once, by who decided', () => {
+      writeLog([
+        {
+          ts: '2026-05-08T12:00:00Z',
+          tool: 'Bash',
+          decision: 'deny',
+          checkedBy: 'local-decision',
+          decidedBy: 'person',
+          channel: 'terminal',
+          cardId: 'c1',
+        },
+        {
+          ts: '2026-05-08T12:00:00Z',
+          tool: 'Bash',
+          decision: 'deny',
+          source: 'daemon',
+          decidedBy: 'person',
+          channel: 'terminal',
+          cardId: 'c1',
+        },
+        {
+          ts: '2026-05-08T12:01:00Z',
+          tool: 'Bash',
+          decision: 'deny',
+          checkedBy: 'timeout',
+          decidedBy: 'timer',
+          cardId: 'c2',
+        },
+        {
+          ts: '2026-05-08T12:01:00Z',
+          tool: 'Bash',
+          decision: 'auto-deny',
+          source: 'daemon',
+          decidedBy: 'timer',
+          cardId: 'c2',
+        },
+        {
+          ts: '2026-05-08T12:02:00Z',
+          tool: 'Bash',
+          decision: 'allow',
+          checkedBy: 'daemon',
+          decidedBy: 'person',
+          channel: 'monitor',
+          cardId: 'c3',
+        },
+        {
+          ts: '2026-05-08T12:02:00Z',
+          tool: 'Bash',
+          decision: 'allow',
+          source: 'daemon',
+          decidedBy: 'person',
+          channel: 'monitor',
+          cardId: 'c3',
+        },
+      ]);
+      const result = aggregateReportFromAudit('7d', makeOpts());
+      expect(result.data.userDenied).toBe(1);
+      expect(result.data.timedOut).toBe(1);
+      expect(result.data.userApproved).toBe(1);
+      expect(result.data.hardBlocked).toBe(0);
+    });
+
+    it("an SDK card's daemon row counts by who decided", () => {
+      writeLog([
+        {
+          ts: '2026-05-08T12:00:00Z',
+          tool: 'bash',
+          decision: 'deny',
+          source: 'daemon',
+          decidedBy: 'policy',
+          cardId: 's1',
+        },
+      ]);
+      const result = aggregateReportFromAudit('7d', makeOpts());
+      expect(result.data.userDenied).toBe(0);
+      expect(result.data.hardBlocked).toBe(1);
+    });
+
     it('keeps smart-rule-block (no override) in hardBlocked', () => {
       // Sanity: only `local-decision` moves. Other non-daemon denies
       // (smart-rule-block without resolution, persistent-deny, etc.)
@@ -804,17 +919,16 @@ describe('aggregateReportFromAudit', () => {
 });
 
 // Regression: the local cost reader must source price from the SAME table as
-// the upload path (`pricingFor`), not a hardcoded copy. The copy had drifted —
-// claude-opus-4 read $15/M locally vs the authoritative $5/M upload (a silent
-// 3× gap on every opus-4 session). claudeModelPrice now delegates to
-// pricingFor, so local `node9 report` and cloud Report agree on price.
+// the upload path (`pricingFor`), not a hardcoded copy: two tables drift, and
+// local `node9 report` and cloud Report then disagree on every session of the
+// model. claudeModelPrice delegates to pricingFor.
 describe('claudeModelPrice — single-sourced from pricingFor (no drift)', () => {
-  it('prices claude-opus-4 from pricingFor ($5/M), not the old hardcoded $15/M', () => {
+  it('prices claude-opus-4 from pricingFor, at the price of that model', () => {
     const p = claudeModelPrice('claude-opus-4');
     expect(p).not.toBeNull();
-    // The bug: i was 15e-6. Authoritative (pricingFor / LiteLLM) is 5e-6.
-    expect(p!.i).toBe(5e-6);
-    expect(p!.i).not.toBe(15e-6);
+    // Opus 4 and 4.1 are $15 per million input tokens; $5 is Opus 4.5 and later.
+    expect(p!.i).toBe(pricingFor('claude-opus-4')![0]);
+    expect(p!.i).toBe(15e-6);
   });
 
   it('returns exactly what pricingFor returns, for every Claude tier', () => {

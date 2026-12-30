@@ -9,6 +9,7 @@ const ENV_KEYS = [
   'GEMINI_API_KEY',
   'GEMINI_CLI_VERSION',
   'CURSOR_TRACE_ID',
+  'CURSOR_VERSION',
   'CURSOR_SESSION_ID',
   'AIDER_VERSION',
   'HERMES_SESSION_ID',
@@ -281,5 +282,9 @@ describe('detectAiAgent', () => {
 
   it('returns Terminal for an empty payload with no env-var hints', () => {
     expect(detectAiAgent({})).toBe('Terminal');
+  });
+  it('CURSOR_VERSION (set by Grok Build for every hook) is the Cursor env fallback', () => {
+    process.env.CURSOR_VERSION = '3.32.24';
+    expect(detectAiAgent({ tool_name: 'x' })).toBe('Cursor');
   });
 });

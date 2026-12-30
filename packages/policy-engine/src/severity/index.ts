@@ -57,6 +57,8 @@ export function classifyRuleSeverity(
     'flushall',
     'flushdb',
     'pipe-shell',
+    'reverse-shell',
+    'env-exfil',
   ];
   if (criticalPatterns.some((p) => n.includes(p))) return 'critical';
 
@@ -65,10 +67,17 @@ export function classifyRuleSeverity(
     'force-push',
     'force_push',
     'git-destructive',
+    'git-hooks-bypass',
+    'git-hook-write',
+    'git-hooks-path',
+    'agent-file-content',
+    'agent-hooks-change',
     'reset-hard',
     'rebase',
     'delete-branch',
     'delete-remote',
+    'unknown-registry',
+    'system-processes',
   ];
   if (highPatterns.some((p) => n.includes(p))) return 'high';
 
@@ -115,6 +124,17 @@ export function narrativeRuleLabel(name: string): string {
     force_push: 'force pushes',
     'reset-hard': 'git reset --hard',
     'git-destructive': 'destructive git operations',
+    'git-hooks-bypass': 'git hooks bypassed',
+    'git-hook-write': 'git hook written',
+    'git-hooks-path': 'git hooks pointed at another folder',
+    'git-stage-all': 'staging everything at once',
+    'reverse-shell': 'reverse shell',
+    'env-exfil': 'environment sent out',
+    'unknown-registry': 'install from an unknown registry',
+    'system-processes': 'system service stopped',
+    'agent-file-write': 'agent instruction file written',
+    'agent-file-content': 'instruction written into an agent file',
+    'agent-hooks-change': 'agent hooks changed',
     'delete-branch': 'branch deletion',
     'delete-remote': 'remote deletion',
     rebase: 'git rebase',

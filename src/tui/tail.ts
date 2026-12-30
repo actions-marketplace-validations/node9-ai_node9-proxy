@@ -1,5 +1,6 @@
 // src/tui/tail.ts — Terminal Flight Recorder + Interactive Approvals
 import http from 'http';
+import { readConfigFileLegacy, writeLocalConfig } from '../config/write';
 import chalk from 'chalk';
 import fs from 'fs';
 import os from 'os';
@@ -10,6 +11,7 @@ import { openStartupLogFd, recordStartupState } from '../daemon/startup-log';
 import { DAEMON_PORT } from '../daemon';
 import { getInternalToken } from '../auth/daemon';
 import { safeMessage } from '../utils/safe-text';
+import { extractCommandPattern, persistentScope } from '../auth/state';
 
 const PID_FILE = path.join(os.homedir(), '.node9', 'daemon.pid');
 
@@ -96,9 +98,15 @@ interface ApprovalRequest {
     matchedWord?: string;
     ruleName?: string;
     ruleDescription?: string;
+    /** fw#318: the destinations an exposure review holds; enables [s]. */
+    exposureDestinations?: string[];
+    trustProject?: [from: string, to: string];
   };
   /** When set, shows the [1]/[2]/[3] recovery menu instead of the standard [y/n/a/t] prompt. */
   recoveryCommand?: string;
+  /** Epoch ms when the card's timer denies it; null for no timer; absent
+   *  from a daemon older than the card protocol. */
+  deadline?: number | null;
   /**
    * When true, the card is informational only — the tty menu in the hook process is the
    * decision maker. Tail shows context + "awaiting tty" message, no keypress.
@@ -419,12 +427,19 @@ function postDecisionHttp(
   decision: 'allow' | 'deny' | 'trust',
   authToken: string,
   port: number,
-  opts?: { persist?: boolean; trustDuration?: string; reason?: string; source?: string }
-): Promise<void> {
+  opts?: {
+    persist?: boolean;
+    trustDuration?: string;
+    reason?: string;
+    source?: string;
+    trustRecipients?: boolean;
+  }
+): Promise<{ decision: string; label: string } | null> {
   return new Promise((resolve, reject) => {
     const bodyObj: Record<string, unknown> = { decision, source: opts?.source ?? 'terminal' };
     if (opts?.persist) bodyObj.persist = true;
     if (opts?.trustDuration) bodyObj.trustDuration = opts.trustDuration;
+    if (opts?.trustRecipients) bodyObj.trustRecipients = true;
     if (opts?.reason) bodyObj.reason = opts.reason;
     const body = JSON.stringify(bodyObj);
     const req = http.request(
@@ -443,10 +458,26 @@ function postDecisionHttp(
         },
       },
       (res) => {
-        res.resume();
-        // 200 = success, 409 = idempotent conflict (another racer already decided) — both ok
-        if (res.statusCode === 200 || res.statusCode === 409) resolve();
-        else reject(new Error(`POST /decision returned ${res.statusCode}`));
+        let text = '';
+        res.setEncoding('utf8');
+        res.on('data', (c: string) => (text += c));
+        res.on('end', () => {
+          // 200 = this answer won. 409 = the card was already decided (the
+          // timer, Slack, the native popup): resolve with what won, so the
+          // card can say so instead of showing this answer.
+          if (res.statusCode === 200) return resolve(null);
+          if (res.statusCode === 409) {
+            try {
+              const r = (JSON.parse(text) as { record?: { decision?: string; label?: string } })
+                .record;
+              if (r?.decision && r.label) return resolve({ decision: r.decision, label: r.label });
+            } catch {
+              /* an older daemon's 409 has no record */
+            }
+            return resolve(null);
+          }
+          reject(new Error(`POST /decision returned ${res.statusCode}`));
+        });
       }
     );
     req.on('error', reject);
@@ -496,7 +527,27 @@ function cleanBlockedBy(raw: string): string {
   return raw;
 }
 
-function buildCardLines(req: ApprovalRequest, localCount: number = 0): string[] {
+/** How long the card waits, from its deadline, for the line under the card. */
+export function deadlineLine(deadline: number | null | undefined, now = Date.now()): string | null {
+  if (deadline === undefined) return null;
+  if (deadline === null) return 'No timeout: waits for your answer';
+  const left = Math.max(0, Math.round((deadline - now) / 1000));
+  const m = Math.floor(left / 60);
+  const sec = left % 60;
+  const at = new Date(deadline).toLocaleTimeString([], { hour12: false });
+  return `Auto-denies in ${m > 0 ? `${m}m ` : ''}${sec}s (at ${at}) if nobody answers`;
+}
+
+/** What [s] trusts on this card, or null: a card that asks where something
+ *  goes offers to trust that place, and no tool-wide standing answer. */
+function trustNoun(req: ApprovalRequest): string | null {
+  const addresses = req.riskMetadata?.exposureDestinations?.length ?? 0;
+  if (addresses > 0) return addresses === 1 ? 'this address' : 'these addresses';
+  return req.riskMetadata?.trustProject ? 'this project' : null;
+}
+
+/** Exported for its label rows: what each standing answer says it covers. */
+export function buildCardLines(req: ApprovalRequest, localCount: number = 0): string[] {
   // Recovery menu: stateful rule with a recoveryCommand uses a different card layout
   if (req.recoveryCommand) {
     return buildRecoveryCardLines(req);
@@ -533,22 +584,45 @@ function buildCardLines(req: ApprovalRequest, localCount: number = 0): string[] 
     lines.push(`${CYAN}║${RESET} ${YELLOW}⚠  ${req.riskMetadata.ruleName}${RESET}`);
   }
 
+  // Exposure card (fw#318): the destinations [s] would trust.
+  const exposure = req.riskMetadata?.exposureDestinations ?? [];
+  if (exposure.length > 0) {
+    const shown = exposure.map((d) => d.replace(/^[a-z]+:/, '')).join(', ');
+    lines.push(`${CYAN}║${RESET} To:      ${BOLD}${shown}${RESET}`);
+  }
+
   if (argsPreview) {
     const argLabel = req.toolName.toLowerCase().includes('bash') ? 'Command' : 'Args   ';
     lines.push(`${CYAN}║${RESET} ${argLabel}:  ${GRAY}${argsPreview}${RESET}`);
   }
 
+  // What the two standing answers cover, said on the card (node9Firewall#343).
+  // [a] is permanent and scoped to the command for a shell tool; [t] is a
+  // 30-minute trust on the command prefix. The daemon computes the same scope
+  // from the same call when it stores the answer.
+  const scope = persistentScope(req.toolName, req.args);
+  const trustPrefix = extractCommandPattern(req.toolName, req.args);
+  const always = safeMessage(scope.label, 48);
+  const trusted = trustPrefix ? ` "${safeMessage(trustPrefix, 32)}"` : '';
+
   // 💡 Insight: show after 2+ prior terminal approvals for this tool (i.e. the 3rd prompt onward)
-  if (localCount >= 2) {
+  const offersTrust = trustNoun(req) !== null;
+  if (localCount >= 2 && !offersTrust) {
     lines.push(
-      `${CYAN}║${RESET} ${YELLOW}💡${RESET} Approved ${localCount}× before — ${BOLD}[a]${RESET}${YELLOW} creates a permanent rule${RESET}`
+      `${CYAN}║${RESET} ${YELLOW}💡${RESET} Approved ${localCount}× before: ${BOLD}[a]${RESET}${YELLOW} allows ${always} from now on${RESET}`
     );
   }
 
+  // An exposure card offers "allow + trust this address" and no tool-wide
+  // standing allow: "Always Allow" answers the wrong question there (fw#343).
+  const timing = deadlineLine(req.deadline);
   lines.push(
     `${CYAN}╚${RESET}`,
+    ...(timing ? [`  ${GRAY}${timing}${RESET}`] : []),
     ``,
-    `  ${BOLD}${GREEN}[↵/y]${RESET} Allow   ${BOLD}${RED}[n]${RESET} Deny   ${BOLD}${YELLOW}[a]${RESET} Always Allow   ${BOLD}${CYAN}[t]${RESET} Trust 30m`,
+    offersTrust
+      ? `  ${BOLD}${GREEN}[↵/y]${RESET} Allow   ${BOLD}${RED}[n]${RESET} Deny   ${BOLD}${CYAN}[s]${RESET} Allow + trust ${trustNoun(req)}`
+      : `  ${BOLD}${GREEN}[↵/y]${RESET} Allow   ${BOLD}${RED}[n]${RESET} Deny   ${BOLD}${YELLOW}[a]${RESET} Always allow ${always}   ${BOLD}${CYAN}[t]${RESET} Trust${trusted} 30m`,
     ``
   );
 
@@ -574,7 +648,7 @@ function buildRecoveryCardLines(req: ApprovalRequest): string[] {
         `  ${BOLD}${YELLOW}[2]${RESET} Redirect AI: "Run '${recoveryCommand}' first, then retry"`,
         `  ${BOLD}${RED}[3]${RESET} Deny & stop  ${GRAY}(hard block)${RESET}`,
         ``,
-        `  ${GRAY}[Timeout: auto-deny]${RESET}`,
+        `  ${GRAY}${deadlineLine(req.deadline) ?? 'Auto-denies at the approval timeout if nobody answers'}${RESET}`,
         `  Select [1-3]: `,
       ];
 
@@ -594,11 +668,8 @@ function buildRecoveryCardLines(req: ApprovalRequest): string[] {
 // ── Approver helpers ─────────────────────────────────────────────────────────
 
 function readApproversFromDisk(): Record<string, boolean> {
-  const configPath = path.join(os.homedir(), '.node9', 'config.json');
   try {
-    const raw = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as Record<string, unknown>;
-    const settings = (raw.settings ?? {}) as Record<string, unknown>;
-    return (settings.approvers ?? {}) as Record<string, boolean>;
+    return (readConfigFileLegacy().settings?.approvers ?? {}) as Record<string, boolean>;
   } catch {
     return {};
   }
@@ -617,15 +688,13 @@ function approverStatusLine(): string {
 }
 
 function toggleApprover(channel: string): void {
-  const configPath = path.join(os.homedir(), '.node9', 'config.json');
   try {
-    const raw = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as Record<string, unknown>;
-    const settings = (raw.settings ?? {}) as Record<string, unknown>;
-    const approvers = (settings.approvers ?? {}) as Record<string, boolean>;
-    approvers[channel] = approvers[channel] === false; // flip: false→true, true/undefined→false
-    settings.approvers = approvers;
-    raw.settings = settings;
-    fs.writeFileSync(configPath, JSON.stringify(raw, null, 2) + '\n');
+    writeLocalConfig((file) => {
+      const settings = (file.settings ??= {});
+      const approvers = (settings.approvers ?? {}) as Record<string, boolean>;
+      approvers[channel] = approvers[channel] === false; // flip: false→true, true/undefined→false
+      settings.approvers = approvers;
+    });
   } catch (err) {
     process.stderr.write(`[node9] toggleApprover failed: ${String(err)}\n`);
   }
@@ -816,7 +885,9 @@ export async function startTail(options: TailOptions = {}): Promise<void> {
       enterIdleMode();
     };
 
-    const settle = (action: 'allow' | 'deny' | 'always-allow' | 'trust' | 'redirect') => {
+    const settle = (
+      action: 'allow' | 'deny' | 'always-allow' | 'trust' | 'redirect' | 'trust-recipients'
+    ) => {
       if (settled) return;
       settled = true;
       cleanup();
@@ -846,7 +917,12 @@ export async function startTail(options: TailOptions = {}): Promise<void> {
       cardLineCount = 0;
 
       // Update local consecutive-allow counter for this toolName
-      if (action === 'allow' || action === 'always-allow' || action === 'trust') {
+      if (
+        action === 'allow' ||
+        action === 'always-allow' ||
+        action === 'trust' ||
+        action === 'trust-recipients'
+      ) {
         localAllowCounts.set(req.toolName, (localAllowCounts.get(req.toolName) ?? 0) + 1);
       } else if (action === 'deny' || action === 'redirect') {
         localAllowCounts.delete(req.toolName);
@@ -855,10 +931,20 @@ export async function startTail(options: TailOptions = {}): Promise<void> {
       // Map action to decision + options for the daemon
       let httpDecision: 'allow' | 'deny' | 'trust';
       let httpOpts:
-        { persist?: boolean; trustDuration?: string; reason?: string; source?: string } | undefined;
+        | {
+            persist?: boolean;
+            trustDuration?: string;
+            reason?: string;
+            source?: string;
+            trustRecipients?: boolean;
+          }
+        | undefined;
       if (action === 'always-allow') {
         httpDecision = 'allow';
         httpOpts = { persist: true };
+      } else if (action === 'trust-recipients') {
+        httpDecision = 'allow';
+        httpOpts = { trustRecipients: true };
       } else if (action === 'trust') {
         httpDecision = 'trust';
         httpOpts = { trustDuration: '30m' };
@@ -876,16 +962,23 @@ export async function startTail(options: TailOptions = {}): Promise<void> {
       }
 
       // POST decision best-effort; 409 = another racer already won
-      postDecisionHttp(req.id, httpDecision, authToken, port, httpOpts).catch((err) => {
-        try {
-          fs.appendFileSync(
-            path.join(os.homedir(), '.node9', 'hook-debug.log'),
-            `[tail] POST /decision failed: ${String(err)}\n`
-          );
-        } catch {
-          /* ignore */
-        }
-      });
+      postDecisionHttp(req.id, httpDecision, authToken, port, httpOpts)
+        .then((won) => {
+          if (won && !cardActive)
+            process.stdout.write(
+              `  ${YELLOW}↳ Already decided before your answer: ${won.decision.toUpperCase()} (${safeMessage(won.label, 120)})${RESET}\n`
+            );
+        })
+        .catch((err) => {
+          try {
+            fs.appendFileSync(
+              path.join(os.homedir(), '.node9', 'hook-debug.log'),
+              `[tail] POST /decision failed: ${String(err)}\n`
+            );
+          } catch {
+            /* ignore */
+          }
+        });
 
       // Decision is already stamped on the card above — no separate activity line needed.
 
@@ -950,9 +1043,11 @@ export async function startTail(options: TailOptions = {}): Promise<void> {
           settle('allow');
         } else if (name === 'n' || name === 'd' || (key?.ctrl && name === 'c')) {
           settle('deny');
-        } else if (name === 'a') {
+        } else if (name === 's' && trustNoun(req) !== null) {
+          settle('trust-recipients');
+        } else if (name === 'a' && trustNoun(req) === null) {
           settle('always-allow');
-        } else if (name === 't') {
+        } else if (name === 't' && trustNoun(req) === null) {
           settle('trust');
         }
       }
@@ -983,7 +1078,9 @@ export async function startTail(options: TailOptions = {}): Promise<void> {
 
   console.log(chalk.cyan.bold(`\n🛰️  Node9 tail`));
   if (canApprove) {
-    console.log(chalk.dim('Card: [↵/y] Allow  [n] Deny  [a] Always  [t] Trust 30m'));
+    console.log(
+      chalk.dim('Card: [↵/y] Allow  [n] Deny  [a] Always allow this command  [t] Trust 30m')
+    );
     console.log(chalk.dim(`Approvers (toggle): ${approverStatusLine()}  [q] quit`));
   }
   const ctxStat = readSessionUsage();

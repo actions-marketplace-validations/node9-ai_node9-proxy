@@ -1,3 +1,11 @@
+import type { InspectionInput, InspectionLayers, DlpMatch } from '@node9/policy-engine';
+import {
+  reviewsEveryInline,
+  isBlockAll,
+  checkValue,
+  fileToolOperation,
+} from '@node9/policy-engine';
+import { AsyncLocalStorage } from 'async_hooks';
 // src/policy/index.ts
 // Host wrapper around @node9/policy-engine.
 //
@@ -9,20 +17,47 @@
 //   - keeps the explainPolicy waterfall (heavy fs/os/process I/O)
 
 import fs from 'fs';
+import { readCappedText } from '../utils/read-capped';
 import path from 'path';
 import os from 'os';
-import { scanArgs, scanFilePath } from '../dlp';
+import { readSmallFile } from '../utils/read-small-file';
+import { forecastRun } from '../auth/forecast-context';
+import { liveNode9Install, node9FolderAt } from '../node9-install';
+import { worktreeState, branchState } from './worktree-state';
+import { createGitRemoteReader } from './git-remotes';
+import { scanArgumentSecrets, scanFilePath, toolScanPaths, detectArgsPii } from '../dlp';
+import {
+  runStatelessGates,
+  combineWithEngine,
+  GATE_LABELS,
+  PRE_ENGINE_GATES,
+  type PreEngineGate,
+  type StatelessGates,
+} from './gate-order';
+import { prepareFileAccesses, type PreparedFileAccess } from './file-access';
+import { runPackageCheck } from '../supply-chain/check';
+import { configuredRegistryHosts } from '../supply-chain/registries';
 import { getConfig, getActiveEnvironment } from '../config';
+import { projectFileStatus } from '../notices/project-file-notice';
 import { checkProvenance } from '../utils/provenance.js';
 import { matchesTrustedHost, isTrustedHost } from '../auth/trusted-hosts.js';
 import {
   evaluatePolicy as engineEvaluatePolicy,
   isIgnoredTool as engineIsIgnoredTool,
   matchesPattern,
+  getNestedValue,
   evaluateSmartConditions,
   detectDangerousShellExec,
   analyzeShellCommand,
+  resolveShellInput,
+  shellRuleArgs,
+  inspectionEntry,
+  inspectionLayers,
+  evaluateProtectedFileAccess,
+  catalogSettingsFromConfig,
   type PolicyVerdict,
+  analysisBudgetSpent,
+  onUnreadText,
 } from '@node9/policy-engine';
 
 export {
@@ -34,11 +69,30 @@ export {
   checkDangerousSql,
   detectInlineExec,
 } from '@node9/policy-engine';
-import { detectInlineExec, toolMatchesRule } from '@node9/policy-engine';
+import {
+  detectInlineExec,
+  inlineExecReview,
+  inlineExecReason,
+  inlineExecDescription,
+  toolMatchesRule,
+} from '@node9/policy-engine';
 
 // ── evaluatePolicy — host wrapper that injects config + I/O hooks ───────────
 
-export async function evaluatePolicy(
+/** The call being judged: calls may overlap in a host that judges many. */
+const judgement = new AsyncLocalStorage<{ unread: boolean }>();
+onUnreadText(() => {
+  const judged = judgement.getStore();
+  if (judged) judged.unread = true;
+});
+
+export function evaluatePolicy(
+  ...call: Parameters<typeof evaluatePolicyIn>
+): Promise<PolicyVerdict> {
+  return judgement.run({ unread: false }, () => evaluatePolicyIn(...call));
+}
+
+async function evaluatePolicyIn(
   toolName: string,
   args?: unknown,
   agent?: string,
@@ -46,15 +100,35 @@ export async function evaluatePolicy(
   // Task #20: the orchestrator's jail guard needs the engine to evaluate the
   // full rule chain for a file tool that would otherwise take the ignored
   // fast path (it has already found a jailed/sensitive path in the args).
-  opts?: { skipIgnoredFastPath?: boolean }
+  opts?: {
+    skipIgnoredFastPath?: boolean;
+    fileAccess?: PreparedFileAccess;
+    config?: ReturnType<typeof getConfig>;
+    /** The gate's scanArgumentSecrets(args) for these arguments, when already computed. */
+    argumentScan?: DlpMatch | null;
+    /** The MCP server label the caller resolved (gateway or hook), for rules
+     *  scoped to a server (node9Firewall#390). */
+    mcpServer?: string;
+  }
 ): Promise<PolicyVerdict> {
-  const config = getConfig();
+  const judged = judgement.getStore() ?? { unread: false };
+  const config = opts?.config ?? getConfig(cwd);
+  const prepared =
+    opts?.fileAccess ?? prepareFileAccesses(toolName, args, cwd, inspectionLayers(config.policy));
   const activeEnvironment = getActiveEnvironment(config) ?? undefined;
-  return engineEvaluatePolicy(
+  const verdict = await engineEvaluatePolicy(
     config,
     toolName,
     args,
-    { agent, cwd, activeEnvironment, skipIgnoredFastPath: opts?.skipIgnoredFastPath },
+    {
+      ...prepared,
+      agent,
+      cwd: prepared.cwd,
+      activeEnvironment,
+      skipIgnoredFastPath: opts?.skipIgnoredFastPath,
+      argumentScan: opts?.argumentScan,
+      mcpServer: opts?.mcpServer,
+    },
     {
       checkProvenance,
       // Managed → match against the org list (frozen with the rest of managed
@@ -64,8 +138,106 @@ export async function evaluatePolicy(
       isTrustedHost: config.policy.trustedHostsManaged
         ? (host: string) => matchesTrustedHost(host, config.policy.trustedHosts)
         : isTrustedHost,
+      readAgentSettings,
+      isConfiguredRegistry: (host: string, at?: string) => configuredRegistryHosts(at).has(host),
+      isGitWorkTreeTop,
+      worktreeState,
+      branchState,
+      // One reader per evaluation: each config file read once, never kept.
+      gitRemoteUrls: createGitRemoteReader(),
+      daemonPid: daemonPidFromFile,
+      // A forecast replays a session: what is installed on the scanning machine
+      // says nothing about the session's, and nothing under HOME is touched.
+      node9Install: () => (forecastRun() ? null : liveInstall()),
+      node9FolderAt: (dir: string) =>
+        forecastRun() ? null : node9FolderAt(dir, liveInstall().packageRoot),
     }
   );
+  // The check ran out of time before it read the whole command (see
+  // beginAnalysisBudget). What it did not read may be anything, the jail's
+  // block among it, so the call is stopped and no person can wave it through:
+  // a review here would turn a credential read the jail would have blocked
+  // into one click (/code-review). Real commands take milliseconds; a command
+  // that needs more than the budget is split into parts. node9Firewall#383.
+  // A text too large to read counts in a host that starts no budget as well.
+  if (analysisBudgetSpent() || judged.unread) return ANALYSIS_BUDGET_BLOCK;
+  return verdict;
+}
+
+/** The running node9, read once: it does not move while this process runs. */
+let liveInstallMemo: ReturnType<typeof liveNode9Install> | undefined;
+function liveInstall(): ReturnType<typeof liveNode9Install> {
+  return (liveInstallMemo ??= liveNode9Install());
+}
+
+/** The verdict for a call whose command node9 did not finish reading. */
+const ANALYSIS_BUDGET_BLOCK: PolicyVerdict = {
+  decision: 'block',
+  blockedByLabel: 'Node9 (AST): block-analysis-budget',
+  reason:
+    'This command is too large or took too long to analyse, so node9 could not read all of what it runs and stopped it. Split it into smaller commands.',
+  ruleDescription:
+    'The command was too large or took too long to analyse, so node9 could not read all of it.',
+  tier: 2,
+  overridable: false,
+  ruleName: 'block-analysis-budget',
+  checkId: 'commands.unanalysable',
+};
+
+/**
+ * The pid ~/.node9/daemon.pid names, for commands.node9-disarm: a `kill` of
+ * that number stops node9. Not checked for liveness: a kill aimed at the
+ * daemon's pid is held whether or not the daemon is up right now.
+ */
+function daemonPidFromFile(): number | null {
+  // A forecast replays a session with no daemon and touches nothing under HOME.
+  if (forecastRun()) return null;
+  const text = readSmallFile(path.join(os.homedir(), '.node9', 'daemon.pid'), 4096);
+  if (text === null) return null;
+  try {
+    const pid = (JSON.parse(text) as { pid?: unknown }).pid;
+    return typeof pid === 'number' && Number.isInteger(pid) && pid > 0 && pid <= 4_194_304
+      ? pid
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `dir` under `cwd` holds a `.git` entry (a directory, or the file a worktree
+ * or a submodule has): it is the top of a work tree. Decides whether
+ * `git -C <dir> add .` stages the whole tree (node9Firewall#413). A cwd that
+ * is not absolute, or a lookup that fails, answers true: the finding stands.
+ */
+function isGitWorkTreeTop(dir: string, cwd: string): boolean {
+  if (!path.isAbsolute(cwd)) return true;
+  try {
+    return fs.existsSync(path.join(path.resolve(cwd, dir), '.git'));
+  } catch {
+    return true;
+  }
+}
+
+/** The most an agent settings file is read for the hooks comparison. */
+const MAX_AGENT_SETTINGS_BYTES = 256 * 1024;
+
+/**
+ * The agent settings file as it is on disk now, for the hooks comparison of
+ * files.agent-instructions (node9Firewall#413 part 4). A regular file within
+ * the cap, read as UTF-8; anything else is null and the engine falls back to
+ * "any mention of hooks in the new text is a change". Never throws.
+ */
+export function readAgentSettings(absPath: string): string | null {
+  // Type and size come from the open descriptor, not a prior stat of the
+  // path (CodeQL js/file-system-race); O_NONBLOCK keeps a FIFO at the path
+  // from hanging the gate on open.
+  const r = readCappedText(
+    absPath,
+    MAX_AGENT_SETTINGS_BYTES,
+    fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0)
+  );
+  return r && !r.truncated ? r.text : null;
 }
 
 /** Returns true when toolName matches an ignoredTools pattern (fast-path, silent allow). */
@@ -111,26 +283,29 @@ function tokenize(toolName: string): string[] {
 function explainExtractShellCommand(
   toolName: string,
   args: unknown,
-  toolInspection: Record<string, string>
+  toolInspection: InspectionLayers
 ): { command: string | null; matchingPattern: string | undefined; fieldName: string } {
-  const patterns = Object.keys(toolInspection);
-  const matchingPattern = patterns.find((p) => matchesPattern(toolName, p));
-  if (!matchingPattern) return { command: null, matchingPattern: undefined, fieldName: 'command' };
-  const fieldPath = toolInspection[matchingPattern];
-  const value =
-    args && typeof args === 'object' ? (args as Record<string, unknown>)[fieldPath] : undefined;
+  const shell = resolveShellInput(toolName, args, toolInspection);
+  const matchingPattern = [
+    ...Object.keys(toolInspection.trusted),
+    ...Object.keys(toolInspection.project ?? {}),
+  ].find((p) => matchesPattern(toolName, p));
+  // Legacy non-shell mappings (notably SQL) still supply tokens for explain.
+  // Do not use this fallback for an ambiguous or malformed shell invocation.
+  const entry = inspectionEntry(toolName, toolInspection);
+  const legacyValue =
+    shell.kind === 'not-shell' && typeof entry === 'string' ? getNestedValue(args, entry) : null;
   return {
-    command: typeof value === 'string' ? value : null,
+    command:
+      shell.kind === 'shell' ? shell.command : typeof legacyValue === 'string' ? legacyValue : null,
     matchingPattern,
-    fieldName: fieldPath,
+    fieldName:
+      shell.kind === 'shell' ? shell.fieldPath : typeof entry === 'string' ? entry : 'command',
   };
 }
 
-function explainIsSqlTool(toolName: string, toolInspection: Record<string, string>): boolean {
-  const patterns = Object.keys(toolInspection);
-  const matchingPattern = patterns.find((p) => matchesPattern(toolName, p));
-  if (!matchingPattern) return false;
-  const fieldName = toolInspection[matchingPattern];
+function explainIsSqlTool(toolName: string, toolInspection: InspectionInput): boolean {
+  const fieldName = inspectionEntry(toolName, toolInspection);
   return fieldName === 'sql' || fieldName === 'query';
 }
 
@@ -145,21 +320,236 @@ const EXPLAIN_AGENT = 'agent';
 /**
  * Diagnostic preview of how node9 would treat a tool call.
  *
- * The DECISION is taken from the real engine (`evaluatePolicy`) so explain can
- * never under-report what the live hook enforces. The step-by-step trace is the
- * human-readable re-derivation in `deriveExplainTrace`. When the two disagree —
- * because the trace omits an engine gate (AST file-op / pipe-chain / SQL /
- * chmod) or applies one the engine suppresses — the engine wins and we append an
- * authoritative step stating the real verdict, plus a NODE9_DEBUG drift canary.
+ * The hook's stateless gates (protected file, DLP, PII, package check) run
+ * first, through the same module the hook uses (`policy/gate-order.ts`,
+ * node9Firewall#405): same order, same stop and review rules. A gate that
+ * stops the call ends the preview there, as the hook returns there. Then the
+ * DECISION is taken from the real engine (`evaluatePolicy`) so explain can
+ * never under-report what the live hook enforces. The step-by-step trace is
+ * the human-readable re-derivation in `deriveExplainTrace`. When the two
+ * disagree the engine wins and an authoritative step states the real verdict,
+ * plus a NODE9_DEBUG drift canary. Last, the gates' reviews meet the engine's
+ * verdict through the hook's combination rules.
+ *
+ * Not modelled: the gates that depend on the running session (file taint,
+ * session taint, outside content, canaries, app permissions, approvals).
  */
 export async function explainPolicy(
   toolName: string,
   args?: unknown,
   agent: string = EXPLAIN_AGENT
 ): Promise<ExplainResult> {
+  const config = getConfig();
+  const prepared = prepareFileAccesses(
+    toolName,
+    args,
+    process.cwd(),
+    inspectionLayers(config.policy)
+  );
+  // The hook skips the file gate and the package check for a manual (Terminal) call.
+  const manual = agent === 'Terminal';
+  const cfg = config.policy.packageCheck;
+  const panicMode = config.settings.panicMode === true;
+  const gates = await runStatelessGates({
+    settings: { panicMode, dlp: config.policy.dlp, toolIgnored: isIgnoredTool(toolName) },
+    // Omitted for a manual call, as the hook skips the gate: no step is shown.
+    file: manual
+      ? undefined
+      : () =>
+          evaluateProtectedFileAccess(
+            prepared.accesses,
+            prepared,
+            catalogSettingsFromConfig(config.settings, config.policy)
+          ),
+    dlp: () => explainDlpMatch(toolName, args, prepared),
+    pii: () => detectArgsPii(args),
+    packageCheck: () =>
+      manual || !cfg?.enabled
+        ? Promise.resolve(null)
+        : runPackageCheck(toolName, args, cfg, prepared.cwd),
+  });
+  const gateSteps = explainGateSteps(gates, { manual, packageOn: cfg?.enabled === true });
+  const waterfall = explainWaterfall(config);
+
+  if (gates.stop) {
+    // The hook returns here, so the engine never runs.
+    const { stop } = gates;
+    return {
+      tool: toolName,
+      args,
+      waterfall,
+      steps: [
+        ...gateSteps,
+        {
+          name: ENGINE_STEP,
+          outcome: 'skip',
+          detail: `Not reached: ${GATE_PLAIN[stop.gate]} blocks before the policy engine runs`,
+          isFinal: false,
+        },
+      ],
+      decision: 'block',
+      blockedByLabel: stop.label,
+      ruleDescription: stop.ruleDescription ?? stop.reason,
+    };
+  }
+
+  const { result } = await explainEngineVerdict(toolName, args, agent, config, prepared);
+  const combined = combineWithEngine(
+    gates,
+    {
+      decision: result.decision,
+      blockedByLabel: result.blockedByLabel,
+      ruleDescription: result.ruleDescription,
+    },
+    { panicMode }
+  );
+  let steps: ExplainStep[] = [...gateSteps, ...result.steps];
+  if (combined.panicked) {
+    steps = [
+      ...steps.map((s) => (s.isFinal ? { ...s, isFinal: false } : s)),
+      {
+        name: 'Panic mode',
+        outcome: 'block',
+        detail: 'Workspace is in panic mode: every review is a block',
+        isFinal: true,
+      },
+    ];
+  } else if (combined.decision !== result.decision) {
+    // A gate's review holds a call the engine allowed: the gate step is the stop.
+    const stopName = explainReviewStopName(gates);
+    steps = steps.map((s) =>
+      s.name === stopName ? { ...s, isFinal: true } : s.isFinal ? { ...s, isFinal: false } : s
+    );
+  }
+  return {
+    ...result,
+    waterfall,
+    steps,
+    decision: combined.decision,
+    blockedByLabel: combined.blockedByLabel ?? result.blockedByLabel,
+    ruleDescription: combined.ruleDescription ?? result.ruleDescription,
+  };
+}
+
+const PACKAGE_STEP = 'Package check';
+const ENGINE_STEP = 'Engine verdict (authoritative)';
+
+/** The step name of each gate, as the preview prints it. */
+const GATE_STEP: Record<PreEngineGate, string> = {
+  file: 'Protected file gate',
+  dlp: 'DLP Content Scanner',
+  pii: 'PII gate',
+  package: PACKAGE_STEP,
+};
+const GATE_PLAIN: Record<PreEngineGate, string> = {
+  file: 'the protected-file check',
+  dlp: 'the DLP scanner',
+  pii: 'the PII gate',
+  package: 'the package check',
+};
+
+/** The same DLP inputs the hook scans: the file path first, then the arguments. */
+function explainDlpMatch(
+  toolName: string,
+  args: unknown,
+  prepared: PreparedFileAccess
+): DlpMatch | null {
+  for (const p of toolScanPaths(toolName, args)) {
+    const hit = scanFilePath(p, prepared.cwd, {
+      systemAccessHandled: prepared.handledPaths.has(p),
+      readOnly: fileToolOperation(toolName, args) === 'read',
+    });
+    if (hit) return hit;
+  }
+  return args !== undefined ? scanArgumentSecrets(args) : null;
+}
+
+/** The gates as steps, in gate order; the gates after a stop are "not reached". */
+function explainGateSteps(
+  gates: StatelessGates,
+  opts: { manual: boolean; packageOn: boolean }
+): ExplainStep[] {
+  const steps: ExplainStep[] = [];
+  const pkg = gates.packageResult;
+  const failed = pkg?.misses.join('; ') ?? '';
+  const misses =
+    !pkg || pkg.misses.length === 0
+      ? ''
+      : pkg.verdict === 'block'
+        ? ` Some lookups failed: ${failed}`
+        : ` Some lookups failed, and a failed lookup does not stop the call: ${failed}`;
+  for (const run of gates.ran) {
+    const name = GATE_STEP[run.gate];
+    if (run.gate === 'package') {
+      if (opts.manual) continue;
+      if (!opts.packageOn) {
+        steps.push({
+          name,
+          outcome: 'skip',
+          detail: 'Package check is off (policy.packageCheck.enabled is false)',
+        });
+        continue;
+      }
+      const outcome: ExplainStep['outcome'] =
+        run.outcome === 'stop'
+          ? 'block'
+          : run.outcome === 'review'
+            ? 'review'
+            : pkg && pkg.checked > 0
+              ? 'checked'
+              : 'skip';
+      steps.push({ name, outcome, detail: run.detail + misses, isFinal: run.outcome === 'stop' });
+      continue;
+    }
+    if (run.gate === 'file' && run.outcome === 'skip') continue;
+    const outcome: ExplainStep['outcome'] =
+      run.outcome === 'stop'
+        ? 'block'
+        : run.outcome === 'review'
+          ? 'review'
+          : run.outcome === 'skip'
+            ? 'skip'
+            : 'checked';
+    steps.push({ name, outcome, detail: run.detail, isFinal: run.outcome === 'stop' });
+  }
+  if (gates.stop) {
+    const after = PRE_ENGINE_GATES.slice(PRE_ENGINE_GATES.indexOf(gates.stop.gate) + 1);
+    for (const gate of after) {
+      if (gate === 'package' && opts.manual) continue;
+      steps.push({
+        name: GATE_STEP[gate],
+        outcome: 'skip',
+        detail: `Not reached: ${GATE_PLAIN[gates.stop.gate]} blocks first`,
+      });
+    }
+  }
+  return steps;
+}
+
+/** The gate whose review holds the call, by the label the hook carries. */
+function explainReviewStopName(gates: StatelessGates): string {
+  if (gates.label === GATE_LABELS.dlpReview) return GATE_STEP.dlp;
+  if (gates.label === GATE_LABELS.packageReview) return GATE_STEP.package;
+  if (gates.reviews.file || gates.reviews.fileIncomplete) return GATE_STEP.file;
+  if (gates.reviews.dlp) return GATE_STEP.dlp;
+  return GATE_STEP.package;
+}
+
+/** The engine verdict, reconciled with the human-readable trace. */
+async function explainEngineVerdict(
+  toolName: string,
+  args: unknown,
+  agent: string,
+  config: ReturnType<typeof getConfig>,
+  prepared: PreparedFileAccess
+): Promise<{ result: ExplainResult; engine: PolicyVerdict }> {
   const derived = await deriveExplainTrace(toolName, args);
-  const engine = await evaluatePolicy(toolName, args, agent);
-  if (derived.decision === engine.decision) return derived;
+  const engine = await evaluatePolicy(toolName, args, agent, prepared.cwd, {
+    fileAccess: prepared,
+    config,
+  });
+  const fileVerdict = engine.checkId?.startsWith('files.');
+  if (derived.decision === engine.decision && !fileVerdict) return { result: derived, engine };
 
   // Drift canary — a gate the engine runs (and the re-derivation models
   // differently) decided this. Loud in debug so the next added gate can't
@@ -172,33 +562,36 @@ export async function explainPolicy(
   }
 
   const engineStep: ExplainStep = {
-    name: 'Engine verdict (authoritative)',
+    name: fileVerdict ? 'Protected file access' : ENGINE_STEP,
     outcome: engine.decision,
-    detail:
-      `${engine.blockedByLabel ?? 'policy engine'}` +
-      `${engine.reason ? `: ${engine.reason}` : ''} — this is the verdict the live hook actually ` +
-      `enforces. It differs from the preview trace above, which models the policy tiers separately ` +
-      `and can drift; the engine is authoritative.`,
+    detail: fileVerdict
+      ? (engine.reason ?? engine.ruleDescription ?? 'Protected file access')
+      : `${engine.blockedByLabel ?? 'policy engine'}` +
+        `${engine.reason ? `: ${engine.reason}` : ''} — this is the verdict the live hook actually ` +
+        `enforces. It differs from the preview trace above, which models the policy tiers separately ` +
+        `and can drift; the engine is authoritative.`,
     isFinal: true,
   };
 
   return {
-    ...derived,
-    steps: [...derived.steps, engineStep],
-    decision: engine.decision,
-    blockedByLabel: engine.blockedByLabel ?? derived.blockedByLabel,
-    ruleDescription: engine.ruleDescription ?? derived.ruleDescription,
+    engine,
+    result: {
+      ...derived,
+      // One stop per preview: the trace's own final step yields to the engine's.
+      steps: [...derived.steps.map((s) => (s.isFinal ? { ...s, isFinal: false } : s)), engineStep],
+      decision: engine.decision,
+      blockedByLabel: engine.blockedByLabel ?? derived.blockedByLabel,
+      ruleDescription: engine.ruleDescription ?? derived.ruleDescription,
+    },
   };
 }
 
-async function deriveExplainTrace(toolName: string, args?: unknown): Promise<ExplainResult> {
-  const steps: ExplainStep[] = [];
-
+/** The config sources, as the preview lists them. */
+function explainWaterfall(config: ReturnType<typeof getConfig>): WaterfallTier[] {
   const globalPath = path.join(os.homedir(), '.node9', 'config.json');
   const projectPath = path.join(process.cwd(), 'node9.config.json');
   const credsPath = path.join(os.homedir(), '.node9', 'credentials.json');
 
-  const config = getConfig();
   // I4: the waterfall must tell the PR-2 truth. On a workspace-governed
   // machine the local tiers exist on disk but are inert for policy, and the
   // env-var mode override is ignored too — labeling them 'active' would
@@ -234,7 +627,9 @@ async function deriveExplainTrace(toolName: string, args?: unknown): Promise<Exp
       path: projectPath,
       ...(wsGoverned && fs.existsSync(projectPath)
         ? { note: 'present — ignored (workspace config governs policy)' }
-        : {}),
+        : projectFileStatus(config.projectFile).length > 0
+          ? { note: projectFileStatus(config.projectFile).join('; ') }
+          : {}),
     },
     {
       tier: 4,
@@ -253,38 +648,16 @@ async function deriveExplainTrace(toolName: string, args?: unknown): Promise<Exp
     },
   ];
 
-  // ── 0. DLP Content Scanner ────────────────────────────────────────────────
+  return waterfall;
+}
+
+async function deriveExplainTrace(toolName: string, args: unknown): Promise<ExplainResult> {
+  const steps: ExplainStep[] = [];
+
+  const config = getConfig();
+  const layers = inspectionLayers(config.policy);
+  const waterfall = explainWaterfall(config);
   const wouldBeIgnored = matchesPattern(toolName, config.policy.ignoredTools);
-  if (config.policy.dlp.enabled && (!wouldBeIgnored || config.policy.dlp.scanIgnoredTools)) {
-    const argsObjE =
-      args && typeof args === 'object' && !Array.isArray(args)
-        ? (args as Record<string, unknown>)
-        : {};
-    const filePathE = String(argsObjE.file_path ?? argsObjE.path ?? argsObjE.filename ?? '');
-    const dlpMatch =
-      (filePathE ? scanFilePath(filePathE) : null) ?? (args !== undefined ? scanArgs(args) : null);
-    if (dlpMatch) {
-      // Mirror the real gate (orchestrator DLP section): reviewAction:'block'
-      // upgrades review-severity matches — explain must not say 'review'
-      // where the gate would block.
-      const dlpBlocks = dlpMatch.severity === 'block' || config.policy.dlp.reviewAction === 'block';
-      steps.push({
-        name: 'DLP Content Scanner',
-        outcome: dlpBlocks ? 'block' : 'review',
-        detail: `🚨 ${dlpMatch.patternName} detected in ${dlpMatch.fieldPath} — sample: ${dlpMatch.redactedSample}`,
-        isFinal: dlpBlocks,
-      });
-      if (dlpBlocks) {
-        return { tool: toolName, args, waterfall, steps, decision: 'block' };
-      }
-    } else {
-      steps.push({
-        name: 'DLP Content Scanner',
-        outcome: 'checked',
-        detail: 'No sensitive credentials detected in args',
-      });
-    }
-  }
 
   // ── 1. Ignored tools ──────────────────────────────────────────────────────
   if (wouldBeIgnored) {
@@ -311,8 +684,8 @@ async function deriveExplainTrace(toolName: string, args?: unknown): Promise<Exp
     // teaches the user the gate is wrong (/code-review round 3).
     const matchedRule = config.policy.smartRules.find(
       (rule) =>
-        toolMatchesRule(toolName, rule.tool, config.policy.toolInspection) &&
-        evaluateSmartConditions(args, rule)
+        toolMatchesRule(toolName, rule.tool, layers) &&
+        evaluateSmartConditions(shellRuleArgs(toolName, args, rule.tool, layers), rule)
     );
     if (matchedRule) {
       const label = `Smart Rule: ${matchedRule.name ?? matchedRule.tool}`;
@@ -357,7 +730,7 @@ async function deriveExplainTrace(toolName: string, args?: unknown): Promise<Exp
     command: shellCommand,
     matchingPattern,
     fieldName,
-  } = explainExtractShellCommand(toolName, args, config.policy.toolInspection);
+  } = explainExtractShellCommand(toolName, args, layers);
   if (shellCommand) {
     const analyzed = analyzeShellCommand(shellCommand);
     allTokens = analyzed.allTokens;
@@ -376,11 +749,38 @@ async function deriveExplainTrace(toolName: string, args?: unknown): Promise<Exp
     // a prompt with `node9 explain` got the wrong answer (/code-review
     // 2026-08-13). Drift here is worse than a miss: it teaches the user the
     // gate is wrong.
-    if (detectInlineExec(shellCommand)) {
+    // fw#385: Strict and Block all ask on every inline call; every other
+    // level asks when the code does something dangerous or cannot be read.
+    const everyInline = reviewsEveryInline(config.settings.mode);
+    const strictInline = everyInline && detectInlineExec(shellCommand);
+    // The jail paths ride along as the gate passes them (node9Firewall#391),
+    // so explain and the hook read a jailed string in inline code the same way.
+    const inline = everyInline ? null : inlineExecReview(shellCommand, config.policy.jailPaths);
+    // The check's value in force, as the engine reads it: `off` skips the
+    // check, `log` records the finding and lets the call through (Soft).
+    const inlineValue = checkValue(
+      catalogSettingsFromConfig(config.settings, config.policy),
+      'commands.inline-exec'
+    );
+    if ((strictInline || inline) && inlineValue === 'off') {
       steps.push({
         name: 'Inline execution',
-        outcome: 'review',
-        detail: 'Inline code execution detected (e.g. "bash -c ...") — always requires review',
+        outcome: 'skip',
+        detail: 'Inline code detected; the check is off (commands.inline-exec: off)',
+      });
+    } else if ((strictInline || inline) && inlineValue === 'log') {
+      steps.push({
+        name: 'Inline execution',
+        outcome: 'allow',
+        detail: `${inline ? inlineExecReason(inline) : 'Inline code execution detected'} — logged, not held at this level (commands.inline-exec: log)`,
+      });
+    } else if (strictInline || inline) {
+      const reason = inline ? inlineExecReason(inline) : undefined;
+      const outcome = inlineValue === 'block' ? 'block' : 'review';
+      steps.push({
+        name: 'Inline execution',
+        outcome,
+        detail: reason ?? 'Inline code execution detected — this level reviews every inline call',
         isFinal: true,
       });
       return {
@@ -388,17 +788,20 @@ async function deriveExplainTrace(toolName: string, args?: unknown): Promise<Exp
         args,
         waterfall,
         steps,
-        decision: 'review',
+        decision: outcome,
         blockedByLabel: 'Node9 Standard (Inline Execution)',
-        ruleDescription:
-          'The AI is running code directly from the command line. Review the full script below before allowing it to execute.',
+        ...(reason ? { reason } : {}),
+        ruleDescription: inlineExecDescription(inline),
       };
+    } else {
+      steps.push({
+        name: 'Inline execution',
+        outcome: 'checked',
+        detail: detectInlineExec(shellCommand)
+          ? 'Inline code that does nothing dangerous'
+          : 'No inline execution pattern detected',
+      });
     }
-    steps.push({
-      name: 'Inline execution',
-      outcome: 'checked',
-      detail: 'No inline execution pattern detected',
-    });
 
     // ── 3b. AST eval detection ────────────────────────────────────────────
     const evalVerdict = detectDangerousShellExec(shellCommand);
@@ -426,7 +829,7 @@ async function deriveExplainTrace(toolName: string, args?: unknown): Promise<Exp
     });
 
     // ── 4. SQL DML keyword stripping ──────────────────────────────────────
-    if (explainIsSqlTool(toolName, config.policy.toolInspection)) {
+    if (explainIsSqlTool(toolName, layers)) {
       allTokens = allTokens.filter((t) => !SQL_DML_KEYWORDS.has(t.toLowerCase()));
       steps.push({
         name: 'SQL token stripping',
@@ -524,12 +927,12 @@ async function deriveExplainTrace(toolName: string, args?: unknown): Promise<Exp
     detail: `No dangerous words matched`,
   });
 
-  // ── 8. Strict mode ────────────────────────────────────────────────────────
-  if (config.settings.mode === 'strict') {
+  // ── 8. Block all: the catch-all ───────────────────────────────────────────
+  if (isBlockAll(config.settings.mode)) {
     steps.push({
-      name: 'Strict mode',
+      name: 'Block all',
       outcome: 'review',
-      detail: 'Mode is "strict" — all tools require approval unless explicitly allowed',
+      detail: 'Level is "block-all" — all tools require approval unless explicitly allowed',
       isFinal: true,
     });
     return {
@@ -542,9 +945,9 @@ async function deriveExplainTrace(toolName: string, args?: unknown): Promise<Exp
     };
   }
   steps.push({
-    name: 'Strict mode',
+    name: 'Block all',
     outcome: 'skip',
-    detail: `Mode is "${config.settings.mode}" — no catch-all review`,
+    detail: `Level is "${config.settings.mode}" — no catch-all review`,
   });
 
   return { tool: toolName, args, waterfall, steps, decision: 'allow' };

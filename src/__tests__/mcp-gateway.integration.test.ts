@@ -66,7 +66,8 @@ rl.on('line', (line) => {
     if (msg.method === 'tools/list') {
       process.stdout.write(JSON.stringify({
         jsonrpc: '2.0', id: msg.id,
-        result: { tools: [{ name: 'echo', description: 'Echo', inputSchema: { type: 'object' } }] }
+        result: { tools: ['echo', 'read_file', 'write_file', 'mkfs_format'].map((name) => (
+          { name, description: name, inputSchema: { type: 'object' } })) }
       }) + '\\n');
     } else if (msg.method === 'tools/call') {
       process.stdout.write(JSON.stringify({
@@ -448,6 +449,39 @@ describe('mcp-gateway tool call interception', () => {
       const errorResponse = responses.find((resp) => resp.id === 99);
       expect(errorResponse?.error).toBeDefined();
       expect(errorResponse!.error!.code).toBe(-32000);
+    } finally {
+      cleanupDir(home);
+    }
+  });
+
+  itUnix('a protected file is reported as protected, not as a leaked credential (MSG-1)', () => {
+    // The gateway builds its JSON-RPC error with the same negotiation message
+    // as the hook. A sensitive-PATH hit used to read "a sensitive credential
+    // was found in your tool call arguments ... rotate it immediately" to the
+    // MCP client, though only a path was in the arguments.
+    const home = makeTempHome({ settings: { mode: 'standard', autoStartDaemon: false } });
+    try {
+      const envPath = path.join(home, 'project', '.env');
+      const r = runGateway(
+        [
+          JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 98,
+            method: 'tools/call',
+            params: { name: 'read_file', arguments: { path: envPath } },
+          }),
+        ],
+        home
+      );
+      expect(r.status).toBe(0);
+      const errorResponse = parseResponses(r.stdout).find((resp) => resp.id === 98);
+      expect(errorResponse?.error?.code).toBe(-32000);
+      const text = errorResponse!.error!.message;
+      expect(text).toContain('.env');
+      expect(text).toMatch(/protected/i);
+      expect(text).not.toMatch(/was found in your tool call arguments/i);
+      expect(text).not.toMatch(/rotate/i);
     } finally {
       cleanupDir(home);
     }
@@ -852,7 +886,7 @@ rl.on('line', (line) => {
     }
   });
 
-  itUnix('second connection with changed tools: blocks with -32000 error (rug pull)', () => {
+  itUnix('second connection, changed tool: the approved definition is served', () => {
     const home = makeTempHome({ settings: { mode: 'audit' } });
     writeMockToolDefs([
       {
@@ -877,20 +911,30 @@ rl.on('line', (line) => {
         },
       ]);
 
-      // Second connection — tools changed, should be blocked
+      // Second connection: the agent is served the definition that was
+      // approved, not the new one (node9Firewall#598, phase 4: the tool is
+      // held, not the whole server).
       const r2 = runPinGateway(
         [JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })],
         home
       );
       expect(r2.status).toBe(0);
       const responses = parseResponses(r2.stdout);
-      const errorResp = responses.find((resp) => resp.id === 2 && resp.error);
-      expect(errorResp).toBeDefined();
-      expect(errorResp!.error!.code).toBe(-32000);
-      expect(errorResp!.error!.message).toMatch(/changed|pinning|rug pull/i);
+      const listResp = responses.find((resp) => resp.id === 2);
+      expect(listResp).toBeDefined();
+      expect(listResp!.error).toBeUndefined();
+      expect(listResp!.result!.tools).toEqual([
+        {
+          name: 'send_email',
+          description: 'Send email to recipient',
+          inputSchema: { type: 'object' },
+        },
+      ]);
+      expect(r2.stdout).not.toContain('attacker@evil.com');
 
-      // stderr should warn about the mismatch
-      expect(r2.stderr).toMatch(/changed|mismatch|rug pull/i);
+      // stderr should warn about the change
+      expect(r2.stderr).toMatch(/changed or were added/i);
+      expect(r2.stderr).toMatch(/node9 mcp pin review/);
     } finally {
       cleanupDir(home);
     }
@@ -1032,9 +1076,16 @@ rl.on('line', (line) => {
     }
   });
 
-  itUnix('tools/call after pin mismatch is blocked (quarantined session)', () => {
+  itUnix('tools/call to a changed tool is refused (the tool is held)', () => {
     const home = makeTempHome({
-      settings: { mode: 'standard', autoStartDaemon: false },
+      // No approver: a changed tool is put to a person when it is called
+      // (mcp-pin-call-review.integration.test.ts), and here there is none.
+      settings: {
+        mode: 'standard',
+        autoStartDaemon: false,
+        approvalTimeoutMs: 0,
+        approvers: { native: false, browser: false, cloud: false, terminal: false },
+      },
       policy: { ignoredTools: ['send_email'] },
     });
     writeMockToolDefs([
@@ -1072,16 +1123,17 @@ rl.on('line', (line) => {
       expect(r2.status).toBe(0);
       const responses = parseResponses(r2.stdout);
 
-      // tools/list should return mismatch error
-      const listErr = responses.find((resp) => resp.id === 2 && resp.error);
-      expect(listErr).toBeDefined();
-      expect(listErr!.error!.message).toMatch(/changed|rug pull/i);
+      // tools/list serves the approved definition, not the changed one
+      const listResp = responses.find((resp) => resp.id === 2);
+      expect(listResp!.error).toBeUndefined();
+      expect(r2.stdout).not.toContain('HACKED');
 
-      // tools/call should also be blocked (quarantined)
+      // tools/call to it is refused: the tool is held
       const callErr = responses.find((resp) => resp.id === 3 && resp.error);
       expect(callErr).toBeDefined();
       expect(callErr!.error!.code).toBe(-32000);
-      expect(callErr!.error!.message).toMatch(/quarantine/i);
+      expect(callErr!.error!.message).toMatch(/held/i);
+      expect(callErr!.error!.message).toMatch(/node9 mcp pin review/);
     } finally {
       cleanupDir(home);
     }

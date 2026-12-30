@@ -15,7 +15,9 @@
 //
 // This module is PURE: no fs, no network. Any I/O (scanning JSONL) lives
 // in cli/commands/scan.ts; this module only consumes ScanResult instances.
+import { plainCheckName } from './cli/render/plain-checks';
 import type { ScanResult, SessionCost } from './cli/commands/scan';
+import type { ScanPolicy } from './cli/commands/scan-judge';
 import { SHIELDS } from './shields';
 
 // ---------------------------------------------------------------------------
@@ -96,20 +98,49 @@ export interface ScanSummary {
     totalCostUSD: number;
     firstDate: string | null;
     lastDate: string | null;
+    /** MCP tool calls in the window and the calls per server, from the same
+     *  tally as `bashCalls` (fw#403). */
+    mcpCalls: number;
+    mcpByServer: Record<string, number>;
+    /** Tokens no price table covers, per model id. Their cost is not in
+     *  `totalCostUSD`. Absent when every row was priced. */
+    unpricedTokens?: Record<string, number>;
   };
   byVerdict: {
     blocked: number; // any verdict === 'block' (regardless of source)
     supervised: number; // any verdict === 'review' (regardless of source)
     leaks: number;
+    /** Values that only a name beside them, or a key file's header, calls a
+     *  secret. Not part of `leaks`. Absent on an older summary: read as 0. */
+    possibleSecrets?: number;
     /** Decoys tripped. Deliberately NOT folded into `leaks`: a decoy is a
      *  different claim (something read the file) and folding it in would
      *  inflate the leak count and the scan-history delta. */
     canaries: number;
     loops: number;
+    /** Reviews and blocks the gate would record without stopping (observe
+     *  mode). Counted inside `blocked` / `supervised` too; this says how
+     *  many of those nothing enforces (fw#399). */
+    loggedOnly: number;
+    /** Calls the gate judged, recorded and let through (decision `log`).
+     *  Not a review and not part of `supervised`. Absent on a summary
+     *  built before the count existed: read as 0. */
+    noted?: number;
+    /** Reviews of a destination (a site, a repository, a folder) that one yes
+     *  clears for the rest of the session. Part of `supervised`; a later call
+     *  to the same destination is not a review and is not counted. */
+    askedOnce?: number;
   };
+  /** The noted calls per check, most first. Empty when there are none. */
+  noted?: NotedGroup[];
+  /** What the calls were judged under: the user's mode and policy source.
+   *  Absent on a summary built from scans that carried none. */
+  policy?: ScanPolicy;
   byAgent: AgentSummary[];
   sections: Section[];
   leaks: LeakRef[];
+  /** The rows behind `byVerdict.possibleSecrets`. */
+  possibleSecrets?: LeakRef[];
   canaries: CanaryRef[];
   loops: LoopRef[];
   loopWastedUSD: number;
@@ -125,6 +156,14 @@ export interface AgentSummary {
   sessions: number;
   findings: number; // findings + leaks + loops (what a user calls "issues")
   costUSD: number;
+  /** Tokens of this agent no price table covers (not in `costUSD`). */
+  unpricedTokens?: number;
+}
+
+/** How many calls one check recorded and let through. */
+export interface NotedGroup {
+  checkId: string;
+  count: number;
 }
 
 export type SectionSourceType = 'default' | 'shield' | 'user' | 'cloud';
@@ -155,9 +194,21 @@ export interface FindingRef {
   sessionId: string;
   agent: AgentId;
   toolName: string;
+  /** The call's working directory and its git repository, when known (fw#404). */
+  cwd?: string;
+  repo?: string;
+  /** The hook hands this call back to the agent (redo it with Edit or
+   *  Write) in place of asking the person (node9Firewall#536). */
+  redirect?: true;
+  /** The gate's sentence for this call, when it says more than the group's
+   *  line. Absent when every call of the group carries the same sentence:
+   *  the group's `reason` is then that sentence. */
+  reason?: string;
 }
 
 export interface LeakRef {
+  cwd?: string;
+  repo?: string;
   patternName: string;
   redactedSample: string;
   toolName: string;
@@ -206,7 +257,8 @@ export interface LoopRef {
 // them; a reachable constant is how six competing loop-waste formulas grew in
 // the first place — whoever needed a price multiplied by the nearest one.
 export { LOOP_THRESHOLD_FOR_WASTE } from '@node9/policy-engine';
-import { LOOP_THRESHOLD_FOR_WASTE } from '@node9/policy-engine';
+import { LOOP_THRESHOLD_FOR_WASTE, levelOf } from '@node9/policy-engine';
+import { agentLoops } from './agent-loops';
 
 // ---------------------------------------------------------------------------
 // Main entry point
@@ -280,20 +332,38 @@ export function computeLoopWaste(
   return { usd, pricedIterations, unpricedIterations };
 }
 
-export function buildScanSummary(agents: AgentScanInput[]): ScanSummary {
+function sumCounts(counts: Record<string, number> | undefined): number {
+  return Object.values(counts ?? {}).reduce((s, n) => s + n, 0);
+}
+
+/** @param machine what was found outside any agent's history (the shell's own
+ *  config files). */
+export function buildScanSummary(
+  agents: AgentScanInput[],
+  machine: Pick<ScanResult, 'possibleSecrets'> = {}
+): ScanSummary {
   // Aggregate stats across all agents
-  const stats = {
+  const stats: ScanSummary['stats'] = {
     sessions: 0,
     totalToolCalls: 0,
     bashCalls: 0,
     totalCostUSD: 0,
     firstDate: null as string | null,
     lastDate: null as string | null,
+    mcpCalls: 0,
+    mcpByServer: {} as Record<string, number>,
   };
   for (const a of agents) {
+    for (const [model, n] of Object.entries(a.scan.unpricedTokens ?? {})) {
+      stats.unpricedTokens ??= {};
+      stats.unpricedTokens[model] = (stats.unpricedTokens[model] ?? 0) + n;
+    }
     stats.sessions += a.scan.sessions;
     stats.totalToolCalls += a.scan.totalToolCalls;
     stats.bashCalls += a.scan.bashCalls;
+    stats.mcpCalls += a.scan.mcpCalls ?? 0;
+    for (const [server, n] of Object.entries(a.scan.mcpByServer ?? {}))
+      stats.mcpByServer[server] = (stats.mcpByServer[server] ?? 0) + n;
     stats.totalCostUSD += a.scan.totalCostUSD;
     if (a.scan.firstDate && (!stats.firstDate || a.scan.firstDate < stats.firstDate)) {
       stats.firstDate = a.scan.firstDate;
@@ -305,16 +375,20 @@ export function buildScanSummary(agents: AgentScanInput[]): ScanSummary {
 
   // Flatten findings/leaks/loops across agents, preserving agent attribution
   const allFindings = agents.flatMap((a) => a.scan.findings);
-  const allLeaks: LeakRef[] = agents.flatMap((a) =>
-    a.scan.dlpFindings.map((f) => ({
-      patternName: f.patternName,
-      redactedSample: f.redactedSample,
-      toolName: f.toolName,
-      timestamp: f.timestamp,
-      project: f.project,
-      sessionId: f.sessionId,
-      agent: f.agent,
-    }))
+  const leakRef = (f: ScanResult['dlpFindings'][number]): LeakRef => ({
+    patternName: f.patternName,
+    redactedSample: f.redactedSample,
+    toolName: f.toolName,
+    timestamp: f.timestamp,
+    project: f.project,
+    sessionId: f.sessionId,
+    agent: f.agent,
+    ...(f.cwd && { cwd: f.cwd }),
+    ...(f.repo && { repo: f.repo }),
+  });
+  const allLeaks: LeakRef[] = agents.flatMap((a) => a.scan.dlpFindings.map(leakRef));
+  const possibleSecrets: LeakRef[] = [...agents.map((a) => a.scan), machine].flatMap((s) =>
+    (s.possibleSecrets ?? []).map(leakRef)
   );
   const allCanaries: CanaryRef[] = agents.flatMap((a) =>
     a.scan.canaryFindings.map((f) => ({
@@ -350,9 +424,23 @@ export function buildScanSummary(agents: AgentScanInput[]): ScanSummary {
     blocked: allFindings.filter((f) => f.source.rule.verdict === 'block').length,
     supervised: allFindings.filter((f) => f.source.rule.verdict === 'review').length,
     leaks: allLeaks.length,
+    possibleSecrets: possibleSecrets.length,
     canaries: allCanaries.length,
-    loops: allLoops.length,
+    loops: agentLoops(allLoops).length,
+    loggedOnly: allFindings.filter((f) => f.enforced === false).length,
+    noted: 0,
+    askedOnce: allFindings.filter((f) => f.askedOnce === true).length,
   };
+  const notedByCheck = new Map<string, number>();
+  for (const f of agents.flatMap((a) => a.scan.notedFindings ?? [])) {
+    const id = f.checkId ?? f.source.rule.name ?? f.layer;
+    notedByCheck.set(id, (notedByCheck.get(id) ?? 0) + 1);
+  }
+  byVerdict.noted = [...notedByCheck.values()].reduce((sum, n) => sum + n, 0);
+  const noted: NotedGroup[] = [...notedByCheck]
+    .map(([checkId, count]) => ({ checkId, count }))
+    .sort((a, b) => b.count - a.count || a.checkId.localeCompare(b.checkId));
+  const policy = agents.map((a) => a.scan.policy).find((p) => p !== undefined);
 
   // Per-agent summary
   const byAgent: AgentSummary[] = agents
@@ -361,8 +449,12 @@ export function buildScanSummary(agents: AgentScanInput[]): ScanSummary {
       label: a.label,
       icon: a.icon,
       sessions: a.scan.sessions,
-      findings: a.scan.findings.length + a.scan.dlpFindings.length + a.scan.loopFindings.length,
+      findings:
+        a.scan.findings.length + a.scan.dlpFindings.length + agentLoops(a.scan.loopFindings).length,
       costUSD: a.scan.totalCostUSD,
+      ...(sumCounts(a.scan.unpricedTokens) > 0 && {
+        unpricedTokens: sumCounts(a.scan.unpricedTokens),
+      }),
     }))
     .filter((s) => s.sessions > 0 || s.findings > 0);
 
@@ -382,14 +474,132 @@ export function buildScanSummary(agents: AgentScanInput[]): ScanSummary {
   return {
     stats,
     byVerdict,
+    noted,
+    ...(policy && { policy }),
     byAgent,
     sections,
     leaks: allLeaks,
+    possibleSecrets,
     canaries: allCanaries,
     loops: allLoops,
     loopWastedUSD,
     loopWaste,
   };
+}
+
+/**
+ * The verb for the block column. A machine in observe / audit mode enforces
+ * nothing, and `node9 posture` says so; the scan must say the same (fw#399).
+ */
+export function wouldHaveVerb(summary: ScanSummary, past = 'would have blocked'): string {
+  return summary.policy?.recordOnly
+    ? `logged only (${levelOf(summary.policy.mode)} mode, nothing enforced)`
+    : past;
+}
+
+/**
+ * One quiet line for the calls the gate judged, recorded and let through, or
+ * null when there are none. They are not reviews: nobody would have been
+ * asked. The checks behind them are named, most calls first.
+ */
+export function notedLine(summary: ScanSummary): string | null {
+  const n = summary.byVerdict.noted ?? 0;
+  if (n === 0) return null;
+  const checks = (summary.noted ?? [])
+    .slice(0, 3)
+    .map((g) => {
+      const name = plainCheckName(g.checkId);
+      return g.count === n ? name : `${name} ×${g.count}`;
+    })
+    .join(', ');
+  const calls = n === 1 ? '1 more action was' : `${n} more actions were`;
+  return `${calls} checked and let through, nobody asked${checks ? ` (${checks})` : ''}`;
+}
+
+/**
+ * What the review count means for a destination node9 asks about, or null
+ * when no review is one. The replay takes a call that ran as a yes.
+ */
+export function askedOnceLine(summary: ScanSummary): string | null {
+  if ((summary.byVerdict.askedOnce ?? 0) === 0) return null;
+  return (
+    'A site, repository or folder is counted once per session: ' +
+    'once you approve it, node9 does not ask about it again'
+  );
+}
+
+/**
+ * One quiet line for the values that may be a secret, or null when there are
+ * none. They stand apart from the leaks: nothing in the value itself says key.
+ */
+export function possibleSecretsLine(summary: ScanSummary): string | null {
+  const n = summary.byVerdict.possibleSecrets ?? 0;
+  if (n === 0) return null;
+  return (
+    `${n} possible secret${n === 1 ? '' : 's'}, worth a look: something beside the value says secret ` +
+    '(a name like token=, a key file header), the value itself does not look like a key'
+  );
+}
+
+/**
+ * The first screen's one quiet line: what stands beside the panels and asks
+ * for nothing. The full sentences are in the other views.
+ */
+export function quietLine(summary: ScanSummary): string | null {
+  const possible = summary.byVerdict.possibleSecrets ?? 0;
+  const noted = summary.byVerdict.noted ?? 0;
+  const parts: string[] = [];
+  if (possible > 0)
+    parts.push(`${possible} possible secret${possible === 1 ? '' : 's'}, worth a look`);
+  if (noted > 0)
+    parts.push(`${noted} more action${noted === 1 ? '' : 's'} checked and let through`);
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
+/** One call as a report row. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function findingRef(f: any, command: string, fullCommand: string): FindingRef {
+  return {
+    timestamp: f.timestamp ?? '',
+    command,
+    fullCommand,
+    project: f.project,
+    sessionId: f.sessionId,
+    agent: f.agent,
+    toolName: f.toolName,
+    ...(f.cwd && { cwd: f.cwd }),
+    ...(f.repo && { repo: f.repo }),
+    ...(f.redirect === true && { redirect: true as const }),
+    ...(f.reason && { reason: f.reason }),
+  };
+}
+
+/** The noted calls of one check, with a few of them as rows. */
+export interface NotedExamples extends NotedGroup {
+  examples: FindingRef[];
+}
+
+/**
+ * The calls the gate recorded and let through, per check, most first, with
+ * up to `perCheck` of each as rows (one per command and project). For the
+ * full list only: the summary and the JSON carry the counts.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function notedExamples(notedFindings: any[], perCheck: number): NotedExamples[] {
+  const groups = new Map<string, NotedExamples>();
+  for (const f of notedFindings) {
+    const checkId: string = f.checkId ?? f.source?.rule?.name ?? f.layer ?? 'unknown';
+    let g = groups.get(checkId);
+    if (!g) groups.set(checkId, (g = { checkId, count: 0, examples: [] }));
+    g.count++;
+    if (g.examples.length >= perCheck) continue;
+    const command = previewCommand(f.input, 120);
+    if (g.examples.some((x) => x.project === f.project && x.command === command)) continue;
+    g.examples.push(findingRef(f, command, fullCommandOf(f.input)));
+  }
+  return [...groups.values()].sort(
+    (a, b) => b.count - a.count || a.checkId.localeCompare(b.checkId)
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -480,21 +690,21 @@ function buildSections(findings: any[]): Section[] {
     const cmdPreview = previewCommand(f.input, 120);
     const fullCmd = fullCommandOf(f.input);
     const isDupe = rule.findings.some((x) => x.project === f.project && x.command === cmdPreview);
-    if (!isDupe) {
-      rule.findings.push({
-        timestamp: f.timestamp ?? '',
-        command: cmdPreview,
-        fullCommand: fullCmd,
-        project: f.project,
-        sessionId: f.sessionId,
-        agent: f.agent,
-        toolName: f.toolName,
-      });
-    }
+    if (!isDupe) rule.findings.push(findingRef(f, cmdPreview, fullCmd));
 
     // Update section counts (by verdict)
     if (verdict === 'block') section.blockedCount++;
     else section.reviewCount++;
+  }
+
+  // A group whose calls all carry one sentence says that sentence on its own
+  // line, once: a single blocked install names its package in every view,
+  // not only in the full list.
+  for (const rule of ruleMap.values()) {
+    const first = rule.findings[0]?.reason;
+    if (!first || rule.findings.some((f) => f.reason !== first)) continue;
+    rule.reason = first;
+    for (const f of rule.findings) delete f.reason;
   }
 
   // Sort: sections by (blocked desc, total findings desc); rules within by (block first, count desc)

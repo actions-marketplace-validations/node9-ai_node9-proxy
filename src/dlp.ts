@@ -9,7 +9,12 @@
 
 import fs from 'fs';
 import path from 'path';
-import { matchSensitivePath, sensitivePathMatch, type DlpMatch } from '@node9/policy-engine';
+import {
+  matchSensitivePath,
+  sensitivePathMatch,
+  jailedGlobTarget,
+  type DlpMatch,
+} from '@node9/policy-engine';
 
 // Re-exports so existing import paths (`from '../dlp'`) keep working.
 export type { DlpMatch, PiiPattern } from '@node9/policy-engine';
@@ -17,6 +22,8 @@ export {
   DLP_PATTERNS,
   DLP_SCAN_LIMITS,
   scanArgs,
+  scanArgumentSecrets,
+  inspectArgumentSecrets,
   scanText,
   redactText,
   scanInjection,
@@ -28,6 +35,51 @@ export {
 export type { CanaryValue, CanaryHit, CanaryView } from '@node9/policy-engine';
 export type { InjectionMatch, InjectionContext, InjectionConfidence } from '@node9/policy-engine';
 
+/** Search tools whose glob argument selects the files they read. */
+const SEARCH_TOOLS = new Set(['grep', 'grep_search']);
+const SEARCH_GLOB_KEYS = ['glob', 'include'];
+
+/**
+ * The paths of a tool call the sensitive-path scan reads: the file or
+ * directory the call names (`file_path`, `path`, `filename`), and for a search
+ * tool with a glob, the file that glob names under it. `Grep { path: DIR,
+ * glob: ".env" }` reads `DIR/.env` as surely as `Grep { path: "DIR/.env" }`;
+ * a glob that also selects ordinary names (`*.ts`) adds nothing
+ * (jailedGlobTarget). One reader for the hook and for `node9 explain`.
+ */
+export function toolScanPaths(toolName: string, args: unknown): string[] {
+  const argsObj =
+    args && typeof args === 'object' && !Array.isArray(args)
+      ? (args as Record<string, unknown>)
+      : {};
+  const named = String(argsObj.file_path ?? argsObj.path ?? argsObj.filename ?? '');
+  const paths = named ? [named] : [];
+  if (!SEARCH_TOOLS.has(toolName.toLowerCase())) return paths;
+  for (const key of SEARCH_GLOB_KEYS) {
+    const glob = argsObj[key];
+    if (typeof glob !== 'string') continue;
+    const target = jailedGlobTarget(glob);
+    if (target) paths.push(named ? path.join(named, target) : target);
+  }
+  return paths;
+}
+
+/** File names the sensitive-path list holds only inside their folder
+ *  (`.kube/config`, `.docker/config.json`). */
+const HELD_WITH_FOLDER = ['config', 'config.json'];
+
+/** Whether the held file is there. A folder that cannot be looked into is
+ *  read as holding it, the answer scanFilePath gives for a path it cannot
+ *  resolve. */
+function holdsFile(file: string): boolean {
+  try {
+    return fs.statSync(file).isFile();
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code !== 'ENOENT' && code !== 'ENOTDIR';
+  }
+}
+
 /**
  * Checks whether a file path argument targets a sensitive credential file.
  * Resolves symlinks (if the file exists) before checking, to prevent symlink
@@ -35,7 +87,17 @@ export type { InjectionMatch, InjectionContext, InjectionConfidence } from '@nod
  *
  * Returns a DlpMatch if the path is sensitive, null if clean.
  */
-export function scanFilePath(filePath: string, cwd = process.cwd()): DlpMatch | null {
+export function scanFilePath(
+  filePath: string,
+  cwd = process.cwd(),
+  options: {
+    systemAccessHandled?: boolean;
+    /** The call only reads the file: public material under `.ssh` is then
+     *  not sensitive (node9Firewall#308). Decided on the RESOLVED path, so a
+     *  `*.pub` symlink to a private key is still the private key. */
+    readOnly?: boolean;
+  } = {}
+): DlpMatch | null {
   if (!filePath) return null;
 
   let resolved: string;
@@ -59,5 +121,15 @@ export function scanFilePath(filePath: string, cwd = process.cwd()): DlpMatch | 
     }
   }
 
-  return matchSensitivePath(resolved, filePath);
+  const named = matchSensitivePath(resolved, filePath, options);
+  if (named) return named;
+  // A folder that holds a held file (`~/.kube` holds `config`): a search aimed
+  // at the folder reads that file. The same pattern list decides, so only the
+  // folders it knows count, and only when the file is there.
+  for (const name of HELD_WITH_FOLDER) {
+    const child = path.join(resolved, name);
+    if (matchSensitivePath(child, filePath, options) && holdsFile(child))
+      return sensitivePathMatch(filePath);
+  }
+  return null;
 }

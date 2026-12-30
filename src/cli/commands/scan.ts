@@ -1,3 +1,4 @@
+import type { ToolInspection } from '@node9/policy-engine';
 // src/cli/commands/scan.ts
 // Registered as `node9 scan` by cli.ts.
 //
@@ -15,32 +16,35 @@ import chalk from 'chalk';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { createHash } from 'crypto';
 import { SHIELDS } from '../../shields';
 import { DEFAULT_CONFIG, getConfig } from '../../config';
 
-// Scan forecasts DEFAULT protection (see the note in the rule-source builder),
-// so rule/tool matching keys off the DEFAULT toolInspection map. Shared with the
-// gate via toolMatchesRule so `node9 scan` and the live gate agree on which
-// rules cover which tool spelling (/code-review 2026-08-13).
-const toolInspectionMap: Record<string, string> = DEFAULT_CONFIG.policy.toolInspection;
+// Every historical call is judged by the live gate through the forecast
+// entry (scan-judge.ts, fw#399). The default inspection map below serves the
+// shell-call COUNT only; the judgement reads the user's own configuration.
+const toolInspectionMap: ToolInspection = DEFAULT_CONFIG.policy.toolInspection;
+import { APP_SHIELD_NAMES, resolveShellInput, type SecretEvidence } from '@node9/policy-engine';
+import { typedByUser } from '../../exposure/fingerprint';
 import {
-  evaluateSmartConditions,
-  matchesPattern,
-  detectDangerousShellExec,
-} from '../../policy/index';
-import {
-  analyzeFsOperation,
-  AST_FS_REGEX_RULES,
-  BUILTIN_SHIELDS,
-  toolMatchesRule,
-  isShellShapedTool,
-} from '@node9/policy-engine';
-import { scanArgs } from '../../dlp';
+  HistoryJudge,
+  findingDedupKey,
+  listFor,
+  dlpDedupKey,
+  leakListFor,
+  secretIn,
+  type PendingPackageCall,
+  type ScanPolicy,
+  type SecretMatch,
+} from './scan-judge';
+import { ScanCache, configHashOf, fileStamp, flushScanCaches } from './scan-cache';
+import { scrubLocalDefaultDbUrls } from '../../local-default-db-url';
+import { decodeProjectDirName } from '../../costSync';
 import { matchCanaryArgs } from '../../dlp';
 import { canaryCtxValues } from '../../canary/registry';
-import { pricingFor } from '../../pricing/litellm';
+import { pricingFor, normalizeModel } from '../../pricing/litellm';
 import { geminiPriceFor } from '../../cost-gemini';
-import { listCodexSessionFiles, parseCodexUsage, codexUsageInWindow } from '../../cost-codex';
+import { listCodexSessionFiles, parseCodexUsage } from '../../cost-codex';
 import { parseCopilotSession } from '../../cost-copilot';
 import { canonicalToolInput } from '../../utils/hook-payload';
 import type { SmartRule } from '../../core';
@@ -53,34 +57,40 @@ import {
 // scan flow (retired v3).
 import {
   buildScanSummary,
+  notedExamples,
+  notedLine,
+  possibleSecretsLine,
+  askedOnceLine,
   agentBadgeText,
   agentColorName,
   type FindingRef,
   type RuleGroup,
   type ScanSummary,
+  wouldHaveVerb,
 } from '../../scan-summary';
-import { getAgentsStatus } from '../../setup';
-import { runBlast, type BlastFinding } from './blast';
+import { agentLoops } from '../../agent-loops';
+import { getAgentWiring } from '../../agent-wiring';
+import { runBlast, labelColumnWidth, type BlastFinding } from './blast';
+import { addonStanding, type AddonStanding } from '../../addons/standing-report';
+import { addonsBandLines, historyPackagesLines, historyPackagesNote } from '../render/addons-band';
+import { resolveHistoryPackages, type HistoryPackages } from './scan-packages';
 import {
+  INSTALL_COMMAND,
+  PANEL_WIDTH,
   boxPanel,
-  classifyScore,
   computeLoopWaste,
-  originForRule,
   relativeDate,
+  relativeAgo,
   rollupByShield,
+  settingsNote,
+  shieldsNotRun,
   topDlpPatterns,
-  topRulesByVerdict,
 } from '../render/scan-derive';
-import { PROTECTIVE_SHIELD_DISCOUNTS } from '../../protection';
+import { PLAIN_LABEL_MAX, plainRows, type PlainRow } from '../render/plain-checks';
 import stringWidth from 'string-width';
 import { buildScanJson } from '../render/scan-json';
 import { listSessionFiles, sessionIdOf } from '../../session-files';
-import {
-  appendScanHistory,
-  computeScanDelta,
-  readPreviousScan,
-  type ScanHistoryRecord,
-} from '../render/scan-history';
+import { appendScanHistory, type ScanHistoryRecord } from '../render/scan-history';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -88,14 +98,14 @@ import {
 
 type RuleSourceType = 'default' | 'shield' | 'user';
 
-interface RuleSource {
+export interface RuleSource {
   shieldName: string;
   shieldLabel: string;
   sourceType: RuleSourceType;
   rule: SmartRule;
 }
 
-interface Finding {
+export interface Finding {
   source: RuleSource;
   toolName: string;
   input: Record<string, unknown>;
@@ -103,16 +113,46 @@ interface Finding {
   project: string;
   sessionId: string;
   agent: 'claude' | 'gemini' | 'codex' | 'antigravity' | 'copilot';
+  /** The catalog check behind the verdict (`commands.sudo`), when known. */
+  checkId?: string;
+  /** What the live gate decides for this call at the user's settings. */
+  decision: 'log' | 'review' | 'block';
+  /** The gate's sentence for this one call, when it says more than the
+   *  rule's line: what the hook shows the person it asks. */
+  reason?: string;
+  /** False when nothing would stop the call: observe mode, or a check in log. */
+  enforced: boolean;
+  /** `settings.mode=observe`, `checks.<id>=log` or `recorded-after-read`,
+   *  when not enforced. */
+  notEnforcedBecause?: string;
+  /** A review the hook hands back to the agent (redo it with Edit or
+   *  Write) in place of asking the person. */
+  redirect?: true;
+  /** A yes to this review covers its destination for the rest of the session. */
+  askedOnce?: true;
+  /** The gate layer that produced the verdict (policy, dlp, package, ...). */
+  layer: string;
+  /** Inputs the forecast could not reproduce for this call. */
+  unknown: string[];
+  /** The call's own working directory and the git repository it sits in
+   *  (home-relative), when the transcript carries a cwd (fw#404). */
+  cwd?: string;
+  repo?: string;
 }
 
-interface DlpFinding {
+export interface DlpFinding {
   patternName: string;
   redactedSample: string;
+  /** `format`: the value has the format of a key. `name`: only what stands
+   *  beside it says secret (`possibleSecrets`). Absent reads as `format`. */
+  evidence?: SecretEvidence;
   toolName: string;
   timestamp: string;
   project: string;
   sessionId: string;
   agent: 'claude' | 'gemini' | 'codex' | 'antigravity' | 'copilot' | 'shell';
+  cwd?: string;
+  repo?: string;
 }
 
 /** A registered decoy credential seen in history. Carries attribution only:
@@ -148,13 +188,19 @@ export interface LoopFinding {
    * Distinguishes a true cyclic agent loop (`'loop'`) from sustained iteration
    * on the same target across a session (`'long-iteration'`).
    *
-   * Heuristic: time span between the first and last call in the group.
+   * A repeat is the same call again: the same command, all of it and not
+   * only the part that is printed, or the same content written to the same
+   * file. Heuristic for a group of repeats, by the time
+   * span between its first and last call:
    *   - < LOOP_TIMESPAN_THRESHOLD_MS  → 'loop' (bursty, agent stuck)
    *   - ≥ LOOP_TIMESPAN_THRESHOLD_MS  → 'long-iteration' (deep work, not waste)
    *
-   * Only `'loop'` findings count toward the wasted-spend total. Long iteration
-   * shows up in a separate "high-iteration files" bucket so deep work isn't
-   * framed as money burned.
+   * Different edits to one file are 'long-iteration' whatever their span:
+   * that is how a file gets written, not an agent going round in circles.
+   *
+   * Only `'loop'` findings are counted as loops, in every view and in the
+   * wasted-spend total (`agentLoops`). Long iteration is listed apart, so
+   * sustained work isn't framed as money burned.
    *
    * Optional for backwards compatibility; missing implies 'loop' (legacy data).
    */
@@ -163,7 +209,19 @@ export interface LoopFinding {
 
 interface JournalEntry {
   type: string;
+  /** In a subagent's transcript: the session that started it. */
+  sessionId?: string;
   timestamp?: string;
+  /** A line the agent host wrote itself (a command's output, a reminder), not the user. */
+  isMeta?: boolean;
+  /** A line of a subagent's own conversation: its "user" is the agent that briefed it. */
+  isSidechain?: boolean;
+  /** The summary that replaced an earlier part of the conversation. */
+  isCompactSummary?: boolean;
+  /** Who wrote a user-role line, on agent hosts that say: `human`, `task-notification`. */
+  origin?: { kind?: string };
+  /** Working directory of the call; Claude Code writes it on every line. */
+  cwd?: string;
   message?: {
     model?: string;
     content?: Array<{
@@ -174,6 +232,7 @@ interface JournalEntry {
       // tool_result fields (present in user-role entries)
       tool_use_id?: string;
       content?: string | Array<{ type: string; text?: string }>;
+      is_error?: boolean;
     }>;
     usage?: {
       input_tokens?: number;
@@ -190,7 +249,15 @@ export interface ScanResult {
   totalToolCalls: number;
   bashCalls: number;
   findings: Finding[];
+  /** Calls the gate judged, recorded and let through (decision `log`): a
+   *  check set to log, or a send to a known destination after an outside
+   *  read. Never part of `findings`, so no view counts them as reviews. */
+  notedFindings?: Finding[];
+  /** Values with the format of a key. */
   dlpFindings: DlpFinding[];
+  /** Values that only a name beside them, or a key file's header, calls a
+   *  secret. Never part of `dlpFindings`, so no view shows them as leaks. */
+  possibleSecrets?: DlpFinding[];
   canaryFindings: CanaryFinding[];
   loopFindings: LoopFinding[];
   totalCostUSD: number;
@@ -212,6 +279,131 @@ export interface ScanResult {
    * unknown, not cheap — and callers must render that difference.
    */
   perSession: SessionCost[];
+  /** What the calls were judged under (the user's configuration and mode).
+   *  Set by the history parsers; merged scans keep the first. */
+  policy?: ScanPolicy;
+  /** MCP tool calls (`mcp__<server>__<tool>`) in the window, from the same
+   *  tally as `bashCalls` (fw#403), and the calls per server. */
+  mcpCalls?: number;
+  mcpByServer?: Record<string, number>;
+  /** Inputs the forecast could not reproduce, per call count (`package-registry`,
+   *  `session-state`, `cloud-gate`). Per file, so a cached file keeps its own. */
+  unknownInputs?: Record<string, number>;
+  /** Tokens of rows whose model has no price in any table, per normalized
+   *  model id. Their cost is NOT in `totalCostUSD`: a renderer must say "not
+   *  priced" rather than show the smaller total as if it were whole. */
+  unpricedTokens?: Record<string, number>;
+  /** Per-file results only: the file's activity split by local day, so a
+   *  window is a merge over days and the judged file never depends on the
+   *  window it was first scanned for (fw#406). Key `YYYY-MM-DD`, or `unknown`
+   *  for events without a timestamp, which every window includes. */
+  days?: Record<string, DayTally>;
+  /** The working directories the judge resolved a configuration for while
+   *  judging this file: the cache re-checks their hashes before a hit. */
+  configCwds?: string[];
+  /** Installs the local malicious-package index could not settle, for the one
+   *  query the scan makes after the walk (scan-packages.ts). */
+  pendingPackages?: PendingPackageCall[];
+}
+
+/** One local day of one transcript: what a window sums. */
+export interface DayTally {
+  events: number;
+  toolCalls: number;
+  bashCalls: number;
+  mcpCalls: number;
+  mcpByServer: Record<string, number>;
+  costUSD: number;
+  unknownInputs: Record<string, number>;
+  /** Same as ScanResult.unpricedTokens, for this day. Absent when all priced. */
+  unpricedTokens?: Record<string, number>;
+  first?: string;
+  last?: string;
+}
+
+/** The local-date key of a timestamp; `unknown` when there is none. The scan
+ *  window starts at local midnight, so a day is in the window exactly when
+ *  its key is at or after the window's. */
+export function dayKey(ts: string | Date | undefined): string {
+  if (!ts) return 'unknown';
+  // A date-only row (cost rollups) names its day already.
+  if (typeof ts === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(ts)) return ts;
+  const d = typeof ts === 'string' ? new Date(ts) : ts;
+  if (Number.isNaN(d.getTime())) return 'unknown';
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${d.getFullYear()}-${m}-${day}`;
+}
+
+/** The day bucket of `ts` on a per-file result, created on first use. A cost
+ *  row (`event: false`) adds money only: it is not an event and carries no
+ *  first/last time (its date has no clock). */
+function dayOf(result: ScanResult, ts: string | undefined, event = true): DayTally {
+  result.days ??= {};
+  const key = dayKey(ts);
+  let d = result.days[key];
+  if (!d) {
+    d = {
+      events: 0,
+      toolCalls: 0,
+      bashCalls: 0,
+      mcpCalls: 0,
+      mcpByServer: {},
+      costUSD: 0,
+      unknownInputs: {},
+    };
+    result.days[key] = d;
+  }
+  if (!event) return d;
+  d.events++;
+  if (ts) {
+    if (!d.first || ts < d.first) d.first = ts;
+    if (!d.last || ts > d.last) d.last = ts;
+  }
+  return d;
+}
+
+function addUnknown(day: DayTally, unknown: readonly string[]): void {
+  for (const u of unknown) day.unknownInputs[u] = (day.unknownInputs[u] ?? 0) + 1;
+}
+
+/** Count one MCP call against the tally when the name is namespaced. */
+function countMcpCall(result: ScanResult, toolName: string, day?: DayTally): void {
+  const m = /^mcp__(.+?)__/.exec(toolName);
+  if (!m) return;
+  result.mcpCalls = (result.mcpCalls ?? 0) + 1;
+  result.mcpByServer ??= {};
+  result.mcpByServer[m[1]] = (result.mcpByServer[m[1]] ?? 0) + 1;
+  if (day) {
+    day.mcpCalls++;
+    day.mcpByServer[m[1]] = (day.mcpByServer[m[1]] ?? 0) + 1;
+  }
+}
+
+/**
+ * How far before the window a file is judged, so the replayed session state
+ * at the window start equals what a whole-file judgement would give: every
+ * piece of state expires within it (exposure 4 h, session taint 30 min, the
+ * loop window 2 min). A day keeps it simple and safe (fw#406).
+ */
+export const STATE_LOOKBACK_MS = 24 * 60 * 60 * 1000;
+
+/** The instant a file is judged from for a window starting at `startDate`. */
+export function judgeFromFor(startDate: Date | null): Date | null {
+  return startDate ? new Date(startDate.getTime() - STATE_LOOKBACK_MS) : null;
+}
+
+/** True when an event is before the judged span (null = the whole file). */
+function beforeJudged(judgeFrom: Date | null, ts: string | undefined): boolean {
+  if (!judgeFrom || !ts) return false;
+  const t = Date.parse(ts);
+  return Number.isFinite(t) && t < judgeFrom.getTime();
+}
+
+/** A transcript whose last write predates the window cannot hold an event
+ *  inside it (transcripts are append-only): it is neither opened nor counted. */
+function fileMayHoldWindow(stamp: { mtimeMs: number } | null, startDate: Date | null): boolean {
+  return !startDate || !stamp || stamp.mtimeMs >= startDate.getTime();
 }
 
 /** Per-session totals. `toolCalls` counts tool_use blocks, matching the
@@ -226,10 +418,19 @@ export interface SessionCost {
 // Pricing (for all-time cost summary)
 // ---------------------------------------------------------------------------
 
+/** Count a row no table can price, on the file and on its day. */
+function noteUnpriced(result: ScanResult, day: DayTally, model: string, tokens: number): void {
+  if (!(tokens > 0)) return;
+  const key = normalizeModel(model);
+  result.unpricedTokens ??= {};
+  result.unpricedTokens[key] = (result.unpricedTokens[key] ?? 0) + tokens;
+  day.unpricedTokens ??= {};
+  day.unpricedTokens[key] = (day.unpricedTokens[key] ?? 0) + tokens;
+}
+
 // Single-sourced from `pricingFor` (LiteLLM) — the SAME table the upload path
 // and `node9 report` use, so every cost surface agrees on price. (Was a
-// hardcoded copy where claude-opus-4 drifted to $15/M vs the authoritative
-// $5/M.)
+// hardcoded copy, and the two tables drifted apart.)
 function claudeModelPrice(model: string): { i: number; o: number; cw: number; cr: number } | null {
   const t = pricingFor(model);
   if (!t) return null;
@@ -390,6 +591,8 @@ const LOOP_TOOLS = new Set([
   'edit',
   'multiedit',
 ]);
+/** Tools whose call writes file content: a repeat is the same content again. */
+const EDIT_LOOP_TOOLS = new Set(['write', 'edit', 'multiedit']);
 const LOOP_THRESHOLD = 3;
 // Time span between first and last call in a group above which we classify as
 // "long iteration" (sustained deep work) rather than "agent loop" (bursty stuck
@@ -423,6 +626,8 @@ export interface StuckTool {
  *
  * Pure function — testable in isolation.
  */
+export { agentLoops };
+
 export function computeStuckTools(loopFindings: LoopFinding[]): StuckTool[] {
   const byTool = new Map<string, number>();
   for (const f of loopFindings) {
@@ -487,17 +692,6 @@ export function buildRecurringPatternSet(
   return recurring;
 }
 
-// AST_FS_REGEX_RULES lives in @node9/policy-engine so the live hook and the
-// CLI scan share one source of truth (see shell/index.ts).
-
-/**
- * Run analyzeFsOperation on a bash command and, if it returns a verdict,
- * append a synthetic finding to `result.findings`. Returns true when a
- * verdict was emitted (so the caller can mark the call ruleMatched).
- *
- * Used by all three agent scan paths (claude/gemini/codex) so the AST-based
- * fs-op rules fire identically regardless of which agent emitted the call.
- */
 /**
  * Per-walker dedup index. The walkers used to call result.findings.some(...)
  * and result.dlpFindings.some(...) inside their per-line loops to suppress
@@ -510,7 +704,7 @@ export function buildRecurringPatternSet(
  * sample|project for DLP). Set.has is O(1); the walk is now linear in the
  * number of input entries instead of quadratic in the output size.
  */
-interface ScanDedup {
+export interface ScanDedup {
   findingsKeys: Set<string>;
   dlpKeys: Set<string>;
   /** canary|<id>|<sessionId>|<agent> -> the finding, so repeats bump count. */
@@ -521,10 +715,6 @@ function emptyScanDedup(): ScanDedup {
   return { findingsKeys: new Set(), dlpKeys: new Set(), canaryIndex: new Map() };
 }
 
-function findingKey(ruleName: string | undefined, inputPreview: string, projLabel: string): string {
-  return `${ruleName ?? '<unnamed>'}|${inputPreview}|${projLabel}`;
-}
-
 /** `~`-relative display for a plant path: the report names the file, not the
  *  user's full home path. */
 function displayHome(p: string): string {
@@ -532,8 +722,11 @@ function displayHome(p: string): string {
   return p.startsWith(home) ? '~' + p.slice(home.length) : p;
 }
 
-function dlpKey(patternName: string, redactedSample: string, projLabel: string): string {
-  return `${patternName}|${redactedSample}|${projLabel}`;
+/** Per-file dedup key of a leak: one row per pattern, sample and project per
+ *  DAY, so the occurrence a window keeps survives when an earlier one is
+ *  outside it (fw#406 review); the merge dedups across days. */
+function dlpKey(match: SecretMatch, projLabel: string, timestamp?: string): string {
+  return `${dlpDedupKey({ ...match, project: projLabel })}|${dayKey(timestamp || undefined)}`;
 }
 
 type CanaryScanValue = ReturnType<typeof canaryCtxValues>[number] & {
@@ -584,7 +777,8 @@ function recordCanaries(
     const v = pool.find((x) => x.id === hit.id);
     if (v) matched.push(v.value);
     pool = pool.filter((x) => x.id !== hit.id);
-    const key = `canary|${hit.id}|${sessionId}|${agent}`;
+    // Per day, like the leaks: the merge sums the days a window keeps.
+    const key = `canary|${hit.id}|${sessionId}|${agent}|${dayKey(timestamp || undefined)}`;
     const existing = dedup.canaryIndex.get(key);
     if (existing) {
       existing.count++;
@@ -650,55 +844,13 @@ function scrubDecoys<T>(subject: T, values: readonly string[]): T {
   return walk(subject, 0) as T;
 }
 
-function pushFsOpAstFinding(
-  command: string,
-  toolName: string,
-  input: Record<string, unknown>,
-  timestamp: string,
-  projLabel: string,
-  sessionId: string,
-  agent: 'claude' | 'gemini' | 'codex' | 'antigravity' | 'copilot',
-  result: ScanResult,
-  dedup: ScanDedup
-): boolean {
-  const fsVerdict = analyzeFsOperation(command);
-  if (!fsVerdict) return false;
-  const synthRule: SmartRule = {
-    name: fsVerdict.ruleName,
-    tool: 'bash',
-    conditions: [],
-    verdict: fsVerdict.verdict,
-    reason: fsVerdict.reason,
-  };
-  const isShieldRule = fsVerdict.ruleName.startsWith('shield:');
-  const synthSource = isShieldRule
-    ? {
-        shieldName: 'project-jail',
-        shieldLabel: 'project-jail (AST)',
-        sourceType: 'shield' as const,
-        rule: synthRule,
-      }
-    : {
-        shieldName: '',
-        shieldLabel: 'default (AST)',
-        sourceType: 'default' as const,
-        rule: synthRule,
-      };
-  const inputPreview = preview(input, 120);
-  const k = findingKey(synthRule.name, inputPreview, projLabel);
-  if (!dedup.findingsKeys.has(k)) {
-    dedup.findingsKeys.add(k);
-    result.findings.push({
-      source: synthSource,
-      toolName,
-      input,
-      timestamp,
-      project: projLabel,
-      sessionId,
-      agent,
-    });
-  }
-  return true;
+/**
+ * What the leak scan of a prompt or a tool result reads: the text without
+ * node9's own decoys and without local default database URLs (neither is the
+ * user's secret). A real credential in the same text is still found.
+ */
+function forLeakScan<T>(subject: T, decoys: readonly string[]): T {
+  return scrubLocalDefaultDbUrls(scrubDecoys(subject, decoys));
 }
 
 /**
@@ -744,117 +896,129 @@ export function sortDlpFindingsByPriority<
   return indexed.map(({ f }) => f);
 }
 
+interface LoopGroup {
+  count: number;
+  timestamp: string;
+  firstTs: number | null;
+  lastTs: number | null;
+  input: Record<string, unknown>;
+  toolName: string;
+  /** Set on a group of identical edits: the file-level group it belongs to. */
+  fileKey?: string;
+}
+
+function countInto(
+  groups: Map<string, LoopGroup>,
+  key: string,
+  call: { toolName: string; input: Record<string, unknown>; timestamp: string },
+  fileKey?: string
+): void {
+  const entry = groups.get(key) ?? {
+    count: 0,
+    timestamp: call.timestamp,
+    firstTs: null,
+    lastTs: null,
+    input: call.input,
+    toolName: call.toolName,
+    ...(fileKey !== undefined && { fileKey }),
+  };
+  entry.count++;
+  const t = call.timestamp ? Date.parse(call.timestamp) : NaN;
+  if (!Number.isNaN(t)) {
+    if (entry.firstTs === null || t < entry.firstTs) entry.firstTs = t;
+    if (entry.lastTs === null || t > entry.lastTs) entry.lastTs = t;
+  }
+  groups.set(key, entry);
+}
+
 export function detectLoops(
   calls: Array<{ toolName: string; input: Record<string, unknown>; timestamp: string }>,
   project: string,
   sessionId: string,
   agent: 'claude' | 'gemini' | 'codex' | 'antigravity' | 'copilot'
 ): LoopFinding[] {
-  const counts = new Map<
-    string,
-    {
-      count: number;
-      timestamp: string;
-      firstTs: number | null;
-      lastTs: number | null;
-      input: Record<string, unknown>;
-      toolName: string;
-    }
-  >();
+  // Repeats: the same command, or the same content to the same file.
+  const repeats = new Map<string, LoopGroup>();
+  // Every edit of one file, whatever it wrote.
+  const fileEdits = new Map<string, LoopGroup>();
   for (const call of calls) {
     const tl = call.toolName.toLowerCase();
     if (!LOOP_TOOLS.has(tl)) continue;
-    const key = tl + '\0' + preview(call.input, 200);
-    const entry = counts.get(key) ?? {
-      count: 0,
-      timestamp: call.timestamp,
-      firstTs: null,
-      lastTs: null,
-      input: call.input,
-      toolName: call.toolName,
-    };
-    entry.count++;
-    const t = call.timestamp ? Date.parse(call.timestamp) : NaN;
-    if (!Number.isNaN(t)) {
-      if (entry.firstTs === null || t < entry.firstTs) entry.firstTs = t;
-      if (entry.lastTs === null || t > entry.lastTs) entry.lastTs = t;
+    if (!EDIT_LOOP_TOOLS.has(tl)) {
+      // The whole command, not the part that is printed: most commands are
+      // longer than a preview, and many open the same way (a variable holding
+      // a long path, an ssh line with its options) and then differ. The
+      // command text only, so the same command under another description is
+      // still the same command. Hashed, to keep the key short.
+      const whole = preview(call.input, Number.POSITIVE_INFINITY);
+      countInto(repeats, tl + '\0' + createHash('sha256').update(whole).digest('hex'), call);
+      continue;
     }
-    counts.set(key, entry);
+    const target = tl + '\0' + preview(call.input, 200);
+    // `preview` reduces an edit to its file path, so on its own it called 38
+    // different edits of one file a loop of 38. The whole input tells one
+    // edit from another; hashed, because a Write carries the file's content.
+    const content = createHash('sha256').update(JSON.stringify(call.input)).digest('hex');
+    countInto(repeats, target + '\0' + content, call, target);
+    countInto(fileEdits, target, call);
   }
   const findings: LoopFinding[] = [];
-  for (const [, entry] of counts) {
-    if (entry.count >= LOOP_THRESHOLD) {
-      const span =
-        entry.firstTs !== null && entry.lastTs !== null ? entry.lastTs - entry.firstTs : 0;
-      const kind: 'loop' | 'long-iteration' =
-        span >= LOOP_TIMESPAN_THRESHOLD_MS ? 'long-iteration' : 'loop';
-      findings.push({
-        toolName: entry.toolName,
-        commandPreview: preview(entry.input, 80),
-        count: entry.count,
-        timestamp: entry.timestamp,
-        project,
-        sessionId,
-        agent,
-        kind,
-      });
-    }
+  const finding = (entry: LoopGroup, count: number, kind: 'loop' | 'long-iteration') =>
+    findings.push({
+      toolName: entry.toolName,
+      commandPreview: preview(entry.input, 80),
+      count,
+      timestamp: entry.timestamp,
+      project,
+      sessionId,
+      agent,
+      kind,
+    });
+  // Calls already reported as identical repeats, per file.
+  const repeated = new Map<string, number>();
+  for (const [, entry] of repeats) {
+    if (entry.count < LOOP_THRESHOLD) continue;
+    const span = entry.firstTs !== null && entry.lastTs !== null ? entry.lastTs - entry.firstTs : 0;
+    finding(entry, entry.count, span >= LOOP_TIMESPAN_THRESHOLD_MS ? 'long-iteration' : 'loop');
+    if (entry.fileKey !== undefined)
+      repeated.set(entry.fileKey, (repeated.get(entry.fileKey) ?? 0) + entry.count);
+  }
+  for (const [fileKey, entry] of fileEdits) {
+    const distinct = entry.count - (repeated.get(fileKey) ?? 0);
+    if (distinct >= LOOP_THRESHOLD) finding(entry, distinct, 'long-iteration');
   }
   return findings.sort((a, b) => b.count - a.count);
-}
-
-// ---------------------------------------------------------------------------
-// Build the rule set for scan
-// ---------------------------------------------------------------------------
-
-export function buildRuleSources(): RuleSource[] {
-  const sources: RuleSource[] = [];
-
-  // 1. All shields (builtin + user-installed)
-  for (const [shieldName, shield] of Object.entries(SHIELDS)) {
-    for (const rule of shield.smartRules) {
-      sources.push({ shieldName, shieldLabel: shieldName, sourceType: 'shield', rule });
-    }
-  }
-
-  // 2. Default built-in rules only — sourced directly from DEFAULT_CONFIG.
-  //
-  // Scan is a pre-install forecast: it answers "what would node9 catch
-  // if you installed it with default protection?". Two consequences:
-  //
-  // 1. User-custom rules from node9.config.json and cloud-synced rules
-  //    are skipped entirely. A fresh user doesn't have those, so
-  //    surfacing them would misrepresent what node9 itself catches.
-  // 2. Defaults are loaded from DEFAULT_CONFIG directly, not from the
-  //    user-merged getConfig() result. Otherwise a user who modified
-  //    a default rule (different verdict, extra condition) would see
-  //    their MODIFIED version fired against history — not the canonical
-  //    default. Forecast must reflect the out-of-the-box defaults.
-  //
-  // Installed users who want to see their OWN rule fires (including
-  // customized defaults) use `node9 report`, which reads the audit log.
-  //
-  // (Decision locked 2026-05-12 — see scan-redesign discussion.)
-  for (const rule of DEFAULT_CONFIG.policy.smartRules) {
-    if (!rule.name) continue;
-    if (rule.name.startsWith('shield:')) continue;
-    sources.push({
-      shieldName: 'default',
-      shieldLabel: 'Default Rules',
-      sourceType: 'default',
-      rule,
-    });
-  }
-
-  return sources;
 }
 
 // ---------------------------------------------------------------------------
 // JSONL scanner
 // ---------------------------------------------------------------------------
 
-function countScanFiles(): number {
+/**
+ * The Gemini session files of one `chats` directory, one per session. Gemini
+ * CLI migrated from a single-object `.json` per session to line-delimited
+ * `.jsonl`; both are read, `.jsonl` preferred when a session has both. One
+ * function for the parser and the progress total (fw#402).
+ */
+function geminiChatFiles(chatsDir: string): string[] {
+  const files = fs
+    .readdirSync(chatsDir)
+    .filter((f) => f.endsWith('.json') || f.endsWith('.jsonl'))
+    .sort((a, b) => Number(b.endsWith('.jsonl')) - Number(a.endsWith('.jsonl')));
+  const seen = new Set<string>();
+  return files.filter((f) => {
+    const id = f.replace(/\.jsonl?$/, '');
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+}
+
+/** The progress-bar total: the same walkers the parsers use, so the bar can
+ *  never show more files scanned than mapped (fw#402: 583/281). */
+export function countScanFiles(startDate: Date | null = null): number {
   let total = 0;
+  const counts = (p: string) => fileMayHoldWindow(fileStamp(p), startDate);
   const claudeDir = path.join(os.homedir(), '.claude', 'projects');
   if (fs.existsSync(claudeDir)) {
     try {
@@ -862,9 +1026,7 @@ function countScanFiles(): number {
         const p = path.join(claudeDir, proj);
         try {
           if (!fs.statSync(p).isDirectory()) continue;
-          total += fs
-            .readdirSync(p)
-            .filter((f) => f.endsWith('.jsonl') && !f.startsWith('agent-')).length;
+          total += listSessionFiles(p).filter((f) => counts(path.join(p, f))).length;
         } catch {
           continue;
         }
@@ -883,7 +1045,9 @@ function countScanFiles(): number {
           const chatsDir = path.join(p, 'chats');
           if (fs.existsSync(chatsDir)) {
             try {
-              total += fs.readdirSync(chatsDir).filter((f) => f.endsWith('.json')).length;
+              total += geminiChatFiles(chatsDir).filter((f) =>
+                counts(path.join(chatsDir, f))
+              ).length;
             } catch {
               /* ignore */
             }
@@ -905,13 +1069,8 @@ function countScanFiles(): number {
         const convPath = path.join(brainDir, conv);
         try {
           if (!fs.statSync(convPath).isDirectory()) continue;
-          const logsDir = path.join(convPath, '.system_generated', 'logs');
-          if (
-            fs.existsSync(path.join(logsDir, 'transcript_full.jsonl')) ||
-            fs.existsSync(path.join(logsDir, 'transcript.jsonl'))
-          ) {
-            total += 1;
-          }
+          const transcript = antigravityTranscriptPath(convPath);
+          if (transcript && counts(transcript)) total += 1;
         } catch {
           continue;
         }
@@ -925,13 +1084,14 @@ function countScanFiles(): number {
   if (fs.existsSync(copilotDir)) {
     try {
       for (const sid of fs.readdirSync(copilotDir)) {
-        if (fs.existsSync(path.join(copilotDir, sid, 'events.jsonl'))) total += 1;
+        const events = path.join(copilotDir, sid, 'events.jsonl');
+        if (fs.existsSync(events) && counts(events)) total += 1;
       }
     } catch {
       /* ignore */
     }
   }
-  total += listCodexSessionFiles().length;
+  total += listCodexSessionFiles().filter((f) => counts(f)).length;
   return total;
 }
 
@@ -966,21 +1126,20 @@ function renderProgressBar(done: number, total: number, lines: number): void {
  * an in-flight [2] walk from ~1 s (one project of work) to ~10-30 ms
  * (one file of work).
  */
-function processClaudeFile(
+async function processClaudeFile(
   file: string,
   projPath: string,
   projLabel: string,
-  ruleSources: RuleSource[],
-  startDate: Date | null,
+  judge: HistoryJudge,
+  judgeFrom: Date | null,
   result: ScanResult,
   dedup: ScanDedup,
   canaryVals: readonly CanaryScanValue[],
-  onProgress?: (done: number) => void,
   onLine?: () => void
-): void {
-  result.filesScanned++;
-  result.sessions++;
-  onProgress?.(result.filesScanned);
+): Promise<boolean> {
+  // The file is judged from `judgeFrom` (the window start less the state
+  // lookback; null = whole) into day buckets; the caller applies the window
+  // when it merges (fw#406). A file is a session: it counts once.
 
   // basename, not the whole relative path: a nested transcript would
   // otherwise get a session id like 'subagents/agent-x'.
@@ -993,7 +1152,7 @@ function processClaudeFile(
   try {
     raw = fs.readFileSync(path.join(projPath, file), 'utf-8');
   } catch {
-    return;
+    return false;
   }
 
   const sessionCalls: Array<{
@@ -1004,10 +1163,16 @@ function processClaudeFile(
 
   // Maps tool_use id → file extension so tool_result scanning can skip code files
   const toolUseFilePaths = new Map<string, string>();
+  // Maps tool_use id → tool name, so a tool result can feed the session state.
+  const toolUseNames = new Map<string, string>();
+  const toolUseInputs = new Map<string, unknown>();
 
   // Metric: secrets before first useful edit
   let firstDlpTs: string | null = null;
   let firstEditTs: string | null = null;
+
+  const projDir = path.basename(projPath);
+  let rootKnown = false;
 
   for (const line of raw.split('\n')) {
     if (!line.trim()) continue;
@@ -1020,12 +1185,20 @@ function processClaudeFile(
       continue;
     }
 
-    if (entry.type !== 'assistant' && entry.type !== 'user') continue;
-
-    // Date filter
-    if (startDate && entry.timestamp) {
-      if (new Date(entry.timestamp) < startDate) continue;
+    // The folder the session was started in (fw#536): Claude names the
+    // project directory after it, so the entry whose cwd spells that name
+    // is the session root. Read before the window cut: the first entries
+    // carry it.
+    if (!rootKnown && typeof entry.cwd === 'string' && claudeDirNameOf(entry.cwd) === projDir) {
+      judge.setSessionRoot(sessionId, entry.cwd);
+      rootKnown = true;
     }
+
+    if (entry.type !== 'assistant' && entry.type !== 'user') continue;
+    if (beforeJudged(judgeFrom, entry.timestamp)) continue;
+
+    const day = dayOf(result, entry.timestamp);
+    if (result.sessions === 0) result.sessions = 1;
 
     // Track date range
     if (entry.timestamp) {
@@ -1037,6 +1210,34 @@ function processClaudeFile(
     // ── User prompt DLP scan ───────────────────────────────────────────
     if (entry.type === 'user') {
       const content = entry.message?.content;
+      // The user's own words, as the UserPromptSubmit hook hands them to the
+      // daemon: a memory write that repeats them carries nothing from a read
+      // (node9Firewall#536). A prompt is a plain string or text blocks; a
+      // line the host wrote itself, a subagent's brief and a background
+      // agent's report are not the user's. Where the transcript names the
+      // writer it decides; the text is still read for the host's own marks.
+      // A line that carries a tool result is the tool's, text blocks and all.
+      const human = entry.origin?.kind === undefined || entry.origin.kind === 'human';
+      const carriesResult = Array.isArray(content) && content.some((b) => b.type === 'tool_result');
+      if (
+        !entry.isMeta &&
+        !entry.isSidechain &&
+        !entry.isCompactSummary &&
+        human &&
+        !carriesResult
+      ) {
+        const typed =
+          typeof content === 'string'
+            ? (content as string)
+            : Array.isArray(content)
+              ? content
+                  .filter((b) => b.type === 'text')
+                  .map((b) => String((b as Record<string, unknown>)['text'] ?? ''))
+                  .join('\n')
+              : '';
+        const own = typedByUser(typed);
+        if (own.trim()) judge.noteUserPrompt(sessionId, own, entry.timestamp ?? '', entry.cwd);
+      }
       if (Array.isArray(content)) {
         const text = content
           .filter((b) => b.type === 'text')
@@ -1054,14 +1255,13 @@ function processClaudeFile(
             dedup,
             canaryVals
           );
-          const dlpMatch = scanArgs(scrubDecoys({ text }, decoysHere0));
+          const dlpMatch = secretIn(forLeakScan({ text }, decoysHere0));
           if (dlpMatch) {
-            const k = dlpKey(dlpMatch.patternName, dlpMatch.redactedSample, projLabel);
+            const k = dlpKey(dlpMatch, projLabel, entry.timestamp ?? '');
             if (!dedup.dlpKeys.has(k)) {
               dedup.dlpKeys.add(k);
-              result.dlpFindings.push({
-                patternName: dlpMatch.patternName,
-                redactedSample: dlpMatch.redactedSample,
+              leakListFor(result, dlpMatch).push({
+                ...dlpMatch,
                 toolName: 'user-prompt',
                 timestamp: entry.timestamp ?? '',
                 project: projLabel,
@@ -1079,6 +1279,9 @@ function processClaudeFile(
         // that are not real secrets (template literals, test fixtures, etc.)
         for (const block of content) {
           if (block.type !== 'tool_result') continue;
+          // Before every skip below: a call that printed nothing ran too.
+          if (block.tool_use_id && block.is_error !== true)
+            judge.noteCallRan(sessionId, block.tool_use_id);
           const filePath = block.tool_use_id ? toolUseFilePaths.get(block.tool_use_id) : undefined;
           if (filePath) {
             const ext = path.extname(filePath).toLowerCase();
@@ -1095,6 +1298,12 @@ function processClaudeFile(
           // (DLP verdict struct, security alert text). Otherwise the
           // scanner re-detects its own redactor output as a "leak".
           if (isNode9SelfOutput(resultText)) continue;
+          const resultTool = block.tool_use_id ? toolUseNames.get(block.tool_use_id) : undefined;
+          if (resultTool)
+            judge.noteToolResult(sessionId, resultTool, entry.timestamp ?? '', entry.cwd, {
+              input: block.tool_use_id ? toolUseInputs.get(block.tool_use_id) : undefined,
+              output: resultText,
+            });
           const decoysHere1 = recordCanaries(
             { text: resultText },
             'tool-result',
@@ -1106,7 +1315,7 @@ function processClaudeFile(
             dedup,
             canaryVals
           );
-          const dlpMatch = scanArgs(scrubDecoys({ text: resultText }, decoysHere1));
+          const dlpMatch = secretIn(forLeakScan({ text: resultText }, decoysHere1));
           if (dlpMatch) {
             // NO fixture demotion here. It ran on dlpMatch.redactedSample, i.e. on
             // maskSecret's OUTPUT, whose asterisks are themselves "6+ repeated
@@ -1116,13 +1325,14 @@ function processClaudeFile(
             // four trailing characters of the secret survive the mask. The job it
             // attempted is done one layer down and on the RAW value, by DLP_STOPWORDS
             // in the engine, before scanArgs returns at all.
-            if (firstDlpTs === null) firstDlpTs = entry.timestamp ?? null;
-            const k = dlpKey(dlpMatch.patternName, dlpMatch.redactedSample, projLabel);
+            if (firstDlpTs === null && dlpMatch.evidence === 'format')
+              firstDlpTs = entry.timestamp ?? null;
+            judge.noteOutputSecret(sessionId, dlpMatch.patternName, entry.timestamp ?? '');
+            const k = dlpKey(dlpMatch, projLabel, entry.timestamp ?? '');
             if (!dedup.dlpKeys.has(k)) {
               dedup.dlpKeys.add(k);
-              result.dlpFindings.push({
-                patternName: dlpMatch.patternName,
-                redactedSample: dlpMatch.redactedSample,
+              leakListFor(result, dlpMatch).push({
+                ...dlpMatch,
                 toolName: 'tool-result',
                 timestamp: entry.timestamp ?? '',
                 project: projLabel,
@@ -1149,6 +1359,17 @@ function processClaudeFile(
           (usage.cache_read_input_tokens ?? 0) * p.cr;
         result.totalCostUSD += rowCost;
         session.costUSD += rowCost;
+        day.costUSD += rowCost;
+      } else {
+        noteUnpriced(
+          result,
+          day,
+          model,
+          (usage.input_tokens ?? 0) +
+            (usage.output_tokens ?? 0) +
+            (usage.cache_creation_input_tokens ?? 0) +
+            (usage.cache_read_input_tokens ?? 0)
+        );
       }
     }
 
@@ -1160,8 +1381,10 @@ function processClaudeFile(
       if (block.type !== 'tool_use') continue;
       result.totalToolCalls++;
       session.toolCalls++;
+      day.toolCalls++;
 
       const toolName = block.name ?? '';
+      countMcpCall(result, toolName, day);
       const toolNameLower = toolName.toLowerCase();
       const input = block.input ?? {};
 
@@ -1169,11 +1392,14 @@ function processClaudeFile(
       if (block.id && typeof input.file_path === 'string') {
         toolUseFilePaths.set(block.id, input.file_path);
       }
+      if (block.id) toolUseNames.set(block.id, toolName);
+      if (block.id) toolUseInputs.set(block.id, input);
 
       sessionCalls.push({ toolName, input, timestamp: entry.timestamp ?? '' });
 
       if (toolNameLower === 'bash' || toolNameLower === 'execute_bash') {
         result.bashCalls++;
+        day.bashCalls++;
       }
 
       // Track first edit/write for early-secrets metric
@@ -1192,15 +1418,9 @@ function processClaudeFile(
       const rawCmd = String(input.command ?? '').trimStart();
       if (/^node9\s+(scan|explain|report|tail|dlp|status|sessions|audit)\b/.test(rawCmd)) continue;
 
-      // ── DLP scan ───────────────────────────────────────────────────
-      // Skip code files — Edit/Write pass full source in old_string/new_string
-      // which contains auth patterns that are not real secrets.
-      const inputFilePath = typeof input.file_path === 'string' ? input.file_path : '';
-      const inputFileExt = inputFilePath ? path.extname(inputFilePath).toLowerCase() : '';
-      // The canary pass runs BEFORE the code-file skip. That skip exists
-      // because source contains auth-SHAPED text which is not a secret; a
-      // decoy is not a shape, it is the exact value node9 planted, so the
-      // skip must not hide it (corpus S6/S6b).
+      // ── Decoys in the arguments ────────────────────────────────────
+      // The registry pass counts every planted value the call carried; the
+      // gate below stops at the first (corpus S6/S6b, S9).
       const canaryInInput = recordCanaries(
         input,
         toolName,
@@ -1212,112 +1432,25 @@ function processClaudeFile(
         dedup,
         canaryVals
       );
-      if (canaryInInput.length === 0 && CODE_EXTENSIONS.has(inputFileExt)) continue;
-
-      const dlpMatch = scanArgs(scrubDecoys(input, canaryInInput));
-      if (dlpMatch) {
-        if (firstDlpTs === null) firstDlpTs = entry.timestamp ?? null;
-        const k = dlpKey(dlpMatch.patternName, dlpMatch.redactedSample, projLabel);
-        if (!dedup.dlpKeys.has(k)) {
-          dedup.dlpKeys.add(k);
-          result.dlpFindings.push({
-            patternName: dlpMatch.patternName,
-            redactedSample: dlpMatch.redactedSample,
-            toolName,
-            timestamp: entry.timestamp ?? '',
-            project: projLabel,
-            sessionId,
-            agent: 'claude',
-          });
-        }
-      }
-
-      // ── AST filesystem-operation detection ─────────────────────────
-      // Runs FIRST so AST-resolved verdicts win over the regex rules,
-      // which can FP on JSON args, heredocs, and chained commands.
-      let astFsMatched = false;
-      // isShellShapedTool — the SAME predicate toolMatchesRule uses, so a rule
-      // matching a tool and the AST suppression for that tool can never
-      // disagree. Hardcoded per-agent literal lists drifted from the rule
-      // matcher and resurrected the `grep "drop table"` false positive that
-      // AST_FS_REGEX_RULES exists to suppress (/code-review round 3).
-      const astRanForBash = isShellShapedTool(toolNameLower, toolInspectionMap);
-      if (astRanForBash) {
-        astFsMatched = pushFsOpAstFinding(
-          String(input.command ?? ''),
+      // One judgement path: the live gate through the forecast entry (fw#399).
+      const judged = await judge.judge(
+        {
+          agent: 'claude',
           toolName,
           input,
-          entry.timestamp ?? '',
-          projLabel,
+          scrubbed: canaryInInput.length ? scrubDecoys(input, canaryInInput) : undefined,
+          timestamp: entry.timestamp ?? '',
           sessionId,
-          'claude',
-          result,
-          dedup
-        );
-      }
-
-      // ── Smart rule matching ────────────────────────────────────────
-      let ruleMatched = astFsMatched;
-      for (const source of ruleSources) {
-        const { rule } = source;
-
-        if (rule.verdict === 'allow') continue;
-        if (!toolMatchesRule(toolNameLower, rule.tool, toolInspectionMap)) continue;
-        // Suppress regex rules that AST already covers (correctly).
-        if (astRanForBash && rule.name && AST_FS_REGEX_RULES.has(rule.name)) continue;
-        if (!evaluateSmartConditions(input, rule)) continue;
-
-        const inputPreview = preview(input, 120);
-        const k = findingKey(rule.name, inputPreview, projLabel);
-        if (!dedup.findingsKeys.has(k)) {
-          dedup.findingsKeys.add(k);
-          result.findings.push({
-            source,
-            toolName,
-            input,
-            timestamp: entry.timestamp ?? '',
-            project: projLabel,
-            sessionId,
-            agent: 'claude',
-          });
-        }
-
-        ruleMatched = true;
-        break; // First matching rule wins per tool call
-      }
-
-      // ── AST shell exec detection (catches eval/bash -c with remote download)
-      if (!ruleMatched && (toolNameLower === 'bash' || toolNameLower === 'execute_bash')) {
-        const shellVerdict = detectDangerousShellExec(String(input.command ?? ''));
-        if (shellVerdict) {
-          const astRule: SmartRule = {
-            name: `ast:bash-safe:${shellVerdict}-shell-exec-remote`,
-            tool: 'bash',
-            conditions: [],
-            verdict: shellVerdict,
-            reason: `Shell execution of remote download detected by AST analysis (bash-safe)`,
-          };
-          const inputPreview = preview(input, 120);
-          const k = findingKey(astRule.name, inputPreview, projLabel);
-          if (!dedup.findingsKeys.has(k)) {
-            dedup.findingsKeys.add(k);
-            result.findings.push({
-              source: {
-                shieldName: 'bash-safe',
-                shieldLabel: 'bash-safe (AST)',
-                sourceType: 'shield',
-                rule: astRule,
-              },
-              toolName,
-              input,
-              timestamp: entry.timestamp ?? '',
-              project: projLabel,
-              sessionId,
-              agent: 'claude',
-            });
-          }
-        }
-      }
+          project: projLabel,
+          ...(block.id && { callId: block.id }),
+          ...(entry.sessionId && { parentSessionId: entry.sessionId }),
+          cwd: entry.cwd,
+        },
+        result,
+        dedup
+      );
+      addUnknown(day, judged.verdict.unknown);
+      if (judged.keyMatched && firstDlpTs === null) firstDlpTs = entry.timestamp ?? null;
     }
   }
   result.loopFindings.push(...detectLoops(sessionCalls, projLabel, sessionId, 'claude'));
@@ -1331,69 +1464,18 @@ function processClaudeFile(
   // this session priced at nothing", which a consumer must be able to tell
   // apart from "we have no record of this session at all".
   result.perSession.push(session);
+  return true;
 }
 
 /**
  * Sync wrapper used by the CLI (`node9 scan`) and the daemon. Walks every
  * project under ~/.claude/projects, applying processClaudeFile per session.
  */
-function processClaudeProject(
+async function processClaudeProject(
   proj: string,
   projectsDir: string,
-  ruleSources: RuleSource[],
-  startDate: Date | null,
-  result: ScanResult,
-  dedup: ScanDedup,
-  canaryVals: readonly CanaryScanValue[],
-  onProgress?: (done: number) => void,
-  onLine?: () => void
-): void {
-  const projPath = path.join(projectsDir, proj);
-  try {
-    if (!fs.statSync(projPath).isDirectory()) return;
-  } catch {
-    return;
-  }
-
-  const projLabel = stripTerminalEscapes(decodeURIComponent(proj).replace(os.homedir(), '~')).slice(
-    0,
-    40
-  );
-
-  let files: string[];
-  try {
-    files = listSessionFiles(projPath);
-  } catch {
-    return;
-  }
-
-  for (const file of files) {
-    processClaudeFile(
-      file,
-      projPath,
-      projLabel,
-      ruleSources,
-      startDate,
-      result,
-      dedup,
-      canaryVals,
-      onProgress,
-      onLine
-    );
-  }
-}
-
-/**
- * Async variant used by the dashboard. Mirrors processClaudeProject but
- * awaits yieldTick() between FILES (not projects) so the event loop's
- * Poll phase can dispatch stdin keypresses (q / Ctrl+C / view switch)
- * with at most one file of latency (~10-30 ms) instead of one project
- * (~100-500 ms).
- */
-async function processClaudeProjectAsync(
-  proj: string,
-  projectsDir: string,
-  ruleSources: RuleSource[],
+  judge: HistoryJudge,
+  cache: ScanCache,
   startDate: Date | null,
   result: ScanResult,
   dedup: ScanDedup,
@@ -1408,10 +1490,7 @@ async function processClaudeProjectAsync(
     return;
   }
 
-  const projLabel = stripTerminalEscapes(decodeURIComponent(proj).replace(os.homedir(), '~')).slice(
-    0,
-    40
-  );
+  const projLabel = claudeProjectLabel(proj);
 
   let files: string[];
   try {
@@ -1421,20 +1500,123 @@ async function processClaudeProjectAsync(
   }
 
   for (const file of files) {
-    processClaudeFile(
+    const filePath = path.join(projPath, file);
+    const stamp = fileStamp(filePath);
+    if (!fileMayHoldWindow(stamp, startDate)) continue;
+    result.filesScanned++;
+    onProgress?.(result.filesScanned);
+    const judgeFrom = judgeFromFor(startDate);
+    const cached = stamp ? cache.get(filePath, stamp, judge, judgeFrom) : null;
+    if (cached) {
+      mergeFileScan(result, cached, dedup, startDate);
+      continue;
+    }
+    const fileResult = emptyScan();
+    const fileDedup = emptyScanDedup();
+    const read = await processClaudeFile(
       file,
       projPath,
       projLabel,
-      ruleSources,
-      startDate,
-      result,
-      dedup,
+      judge,
+      judgeFrom,
+      fileResult,
+      fileDedup,
       canaryVals,
-      onProgress,
       onLine
     );
+    if (read && stamp) cache.put(filePath, stamp, 'claude', fileResult, judge, judgeFrom);
+    mergeFileScan(result, fileResult, dedup, startDate);
+    // A turn of the event loop per file: Ctrl-C can then flush the cache.
     await yieldTick();
   }
+}
+
+/**
+ * Async variant used by the dashboard. Mirrors processClaudeProject but
+ * awaits yieldTick() between FILES (not projects) so the event loop's
+ * Poll phase can dispatch stdin keypresses (q / Ctrl+C / view switch)
+ * with at most one file of latency (~10-30 ms) instead of one project
+ * (~100-500 ms).
+ */
+async function processClaudeProjectAsync(
+  proj: string,
+  projectsDir: string,
+  judge: HistoryJudge,
+  cache: ScanCache,
+  startDate: Date | null,
+  result: ScanResult,
+  dedup: ScanDedup,
+  canaryVals: readonly CanaryScanValue[],
+  onProgress?: (done: number) => void,
+  onLine?: () => void
+): Promise<void> {
+  const projPath = path.join(projectsDir, proj);
+  try {
+    if (!fs.statSync(projPath).isDirectory()) return;
+  } catch {
+    return;
+  }
+
+  const projLabel = claudeProjectLabel(proj);
+
+  let files: string[];
+  try {
+    files = listSessionFiles(projPath);
+  } catch {
+    return;
+  }
+
+  for (const file of files) {
+    const filePath = path.join(projPath, file);
+    const stamp = fileStamp(filePath);
+    if (!fileMayHoldWindow(stamp, startDate)) continue;
+    result.filesScanned++;
+    onProgress?.(result.filesScanned);
+    const judgeFrom = judgeFromFor(startDate);
+    const cached = stamp ? cache.get(filePath, stamp, judge, judgeFrom) : null;
+    if (cached) {
+      mergeFileScan(result, cached, dedup, startDate);
+      continue;
+    }
+    const fileResult = emptyScan();
+    const fileDedup = emptyScanDedup();
+    const read = await processClaudeFile(
+      file,
+      projPath,
+      projLabel,
+      judge,
+      judgeFrom,
+      fileResult,
+      fileDedup,
+      canaryVals,
+      onLine
+    );
+    if (read && stamp) cache.put(filePath, stamp, 'claude', fileResult, judge, judgeFrom);
+    mergeFileScan(result, fileResult, dedup, startDate);
+    // A turn of the event loop per file: Ctrl-C can then flush the cache.
+    await yieldTick();
+    await yieldTick();
+  }
+}
+
+/** The project directory name Claude gives a session started in `cwd`:
+ *  every character that is not a letter or a digit becomes `-`. */
+function claudeDirNameOf(cwd: string): string {
+  return cwd.replace(/[^A-Za-z0-9]/g, '-');
+}
+
+/** Claude names a project directory after the session's cwd with every `/`
+ *  turned into `-` (`-home-user-proj`). Decode it and make it home-relative;
+ *  the old `homedir` replacement never matched the dashed form (fw#404). */
+function claudeProjectLabel(dirName: string): string {
+  const name = decodeURIComponent(dirName);
+  // Match the home directory in its dashed form first: decoding the whole
+  // name would turn a dash inside the home path itself into a slash.
+  const homeDashed = os.homedir().replace(/\//g, '-');
+  const label = name.startsWith(homeDashed)
+    ? '~' + decodeProjectDirName(name.slice(homeDashed.length))
+    : decodeProjectDirName(name);
+  return stripTerminalEscapes(label).slice(0, 40);
 }
 
 /** Promise that resolves on the next event-loop tick. The async walker
@@ -1461,56 +1643,136 @@ function emptyClaudeScan(): ScanResult {
   };
 }
 
-export function scanClaudeHistory(
-  startDate: Date | null,
-  onProgress?: (done: number) => void,
-  onLine?: () => void
-): ScanResult {
-  const projectsDir = path.join(os.homedir(), '.claude', 'projects');
-  const result = emptyClaudeScan();
+/** An empty per-file result; the parsers fill one per transcript and merge. */
+export function emptyScan(): ScanResult {
+  return emptyClaudeScan();
+}
 
-  if (!fs.existsSync(projectsDir)) return result;
+export interface ScanOptions {
+  /** Reuse per-file results from `~/.node9/scan-cache` (fw#400). Default on;
+   *  `--no-cache` and NODE9_SCAN_CACHE=0 turn it off. */
+  cache?: boolean;
+}
 
-  let projDirs: string[];
-  try {
-    projDirs = fs.readdirSync(projectsDir);
-  } catch {
-    return result;
-  }
-
-  const ruleSources = buildRuleSources();
-  const dedup = emptyScanDedup();
-  // Read the registry ONCE per scan invocation and pass it down (never per line).
-  const canaryVals = safeCanaryScanValues();
-
-  for (const proj of projDirs) {
-    processClaudeProject(
-      proj,
-      projectsDir,
-      ruleSources,
-      startDate,
-      result,
-      dedup,
-      canaryVals,
-      onProgress,
-      onLine
-    );
-  }
-
-  return result;
+function openScanCache(judge: HistoryJudge, opts: ScanOptions): ScanCache {
+  return new ScanCache({
+    configHash: configHashOf(judge.configFor(undefined)),
+    enabled: opts.cache !== false && process.env.NODE9_SCAN_CACHE !== '0',
+  });
 }
 
 /**
- * Async variant of scanClaudeHistory used by the dashboard. Yields to the
- * event loop between projects so the UI can repaint and process keypresses
- * (q / Ctrl+C / view switch) while the walk is in flight. The CLI keeps
- * using the sync version above — a print-and-exit flow has no UI to keep
- * responsive and pays no benefit from chunking.
+ * Merge one transcript's result into the run's. The run-wide dedup (a rule
+ * finding repeated across sessions, a leak repeated across files) is applied
+ * here, with the same keys the per-file pass used, so a cached file and a
+ * freshly judged one merge the same way.
  */
-export async function scanClaudeHistoryAsync(
+export function mergeFileScan(
+  result: ScanResult,
+  file: ScanResult,
+  dedup: ScanDedup,
+  startDate: Date | null = null
+): void {
+  // The file was judged whole; the window selects its days (fw#406). An
+  // event without a timestamp is in every window, as it always was.
+  const startKey = startDate ? dayKey(startDate) : null;
+  const dayIn = (key: string) => !startKey || key === 'unknown' || key >= startKey;
+  const tsIn = (ts: string | undefined) => dayIn(dayKey(ts || undefined));
+  const days = Object.entries(file.days ?? {}).filter(([k]) => dayIn(k));
+  const inWindow = !startKey || days.some(([, d]) => d.events > 0 || d.toolCalls > 0);
+
+  if (!startKey) {
+    result.sessions += file.sessions;
+    result.totalToolCalls += file.totalToolCalls;
+    result.bashCalls += file.bashCalls;
+    result.totalCostUSD += file.totalCostUSD;
+    result.sessionsWithEarlySecrets += file.sessionsWithEarlySecrets;
+    if (file.firstDate && (!result.firstDate || file.firstDate < result.firstDate))
+      result.firstDate = file.firstDate;
+    if (file.lastDate && (!result.lastDate || file.lastDate > result.lastDate))
+      result.lastDate = file.lastDate;
+    if (file.mcpCalls) result.mcpCalls = (result.mcpCalls ?? 0) + file.mcpCalls;
+    for (const [server, n] of Object.entries(file.mcpByServer ?? {})) {
+      result.mcpByServer ??= {};
+      result.mcpByServer[server] = (result.mcpByServer[server] ?? 0) + n;
+    }
+    for (const [what, n] of Object.entries(file.unknownInputs ?? {})) {
+      result.unknownInputs ??= {};
+      result.unknownInputs[what] = (result.unknownInputs[what] ?? 0) + n;
+    }
+    for (const [model, n] of Object.entries(file.unpricedTokens ?? {})) {
+      result.unpricedTokens ??= {};
+      result.unpricedTokens[model] = (result.unpricedTokens[model] ?? 0) + n;
+    }
+  } else {
+    if (inWindow) {
+      result.sessions += Math.min(1, file.sessions);
+      result.sessionsWithEarlySecrets += file.sessionsWithEarlySecrets;
+    }
+    for (const [, d] of days) {
+      result.totalToolCalls += d.toolCalls;
+      result.bashCalls += d.bashCalls;
+      result.totalCostUSD += d.costUSD;
+      if (d.mcpCalls) result.mcpCalls = (result.mcpCalls ?? 0) + d.mcpCalls;
+      for (const [server, n] of Object.entries(d.mcpByServer)) {
+        result.mcpByServer ??= {};
+        result.mcpByServer[server] = (result.mcpByServer[server] ?? 0) + n;
+      }
+      for (const [what, n] of Object.entries(d.unknownInputs)) {
+        result.unknownInputs ??= {};
+        result.unknownInputs[what] = (result.unknownInputs[what] ?? 0) + n;
+      }
+      for (const [model, n] of Object.entries(d.unpricedTokens ?? {})) {
+        result.unpricedTokens ??= {};
+        result.unpricedTokens[model] = (result.unpricedTokens[model] ?? 0) + n;
+      }
+      if (d.first && (!result.firstDate || d.first < result.firstDate)) result.firstDate = d.first;
+      if (d.last && (!result.lastDate || d.last > result.lastDate)) result.lastDate = d.last;
+    }
+  }
+  // Session cost rows price loops at the session's own rate: whole-session
+  // figures, kept when the session touches the window.
+  if (inWindow) result.perSession.push(...file.perSession);
+  result.loopFindings.push(...file.loopFindings.filter((l) => tsIn(l.timestamp)));
+  for (const f of [...file.findings, ...(file.notedFindings ?? [])]) {
+    if (!tsIn(f.timestamp)) continue;
+    const k = findingDedupKey(f);
+    if (dedup.findingsKeys.has(k)) continue;
+    dedup.findingsKeys.add(k);
+    listFor(result, f).push(f);
+  }
+  for (const p of file.pendingPackages ?? []) {
+    if (!tsIn(p.call.timestamp)) continue;
+    result.pendingPackages ??= [];
+    result.pendingPackages.push(p);
+  }
+  for (const d of [...file.dlpFindings, ...(file.possibleSecrets ?? [])]) {
+    if (!tsIn(d.timestamp)) continue;
+    const k = dlpDedupKey(d);
+    if (dedup.dlpKeys.has(k)) continue;
+    dedup.dlpKeys.add(k);
+    leakListFor(result, d).push(d);
+  }
+  for (const c of file.canaryFindings) {
+    if (!tsIn(c.timestamp)) continue;
+    const k = `canary|${c.canaryId}|${c.sessionId}|${c.agent}`;
+    const existing = dedup.canaryIndex.get(k);
+    if (existing) {
+      existing.count += c.count;
+      if (c.timestamp && (!existing.timestamp || c.timestamp < existing.timestamp))
+        existing.timestamp = c.timestamp;
+      continue;
+    }
+    dedup.canaryIndex.set(k, c);
+    result.canaryFindings.push(c);
+  }
+}
+
+export async function scanClaudeHistory(
   startDate: Date | null,
   onProgress?: (done: number) => void,
-  onLine?: () => void
+  onLine?: () => void,
+  opts: ScanOptions = {}
 ): Promise<ScanResult> {
   const projectsDir = path.join(os.homedir(), '.claude', 'projects');
   const result = emptyClaudeScan();
@@ -1524,16 +1786,18 @@ export async function scanClaudeHistoryAsync(
     return result;
   }
 
-  const ruleSources = buildRuleSources();
+  const judge = new HistoryJudge();
+  const cache = openScanCache(judge, opts);
   const dedup = emptyScanDedup();
   // Read the registry ONCE per scan invocation and pass it down (never per line).
   const canaryVals = safeCanaryScanValues();
 
   for (const proj of projDirs) {
-    await processClaudeProjectAsync(
+    await processClaudeProject(
       proj,
       projectsDir,
-      ruleSources,
+      judge,
+      cache,
       startDate,
       result,
       dedup,
@@ -1543,6 +1807,59 @@ export async function scanClaudeHistoryAsync(
     );
   }
 
+  cache.close();
+  result.policy = judge.policy(result.unknownInputs ?? {});
+  return result;
+}
+
+/**
+ * Async variant of scanClaudeHistory used by the dashboard. Yields to the
+ * event loop between projects so the UI can repaint and process keypresses
+ * (q / Ctrl+C / view switch) while the walk is in flight. The CLI keeps
+ * using the sync version above — a print-and-exit flow has no UI to keep
+ * responsive and pays no benefit from chunking.
+ */
+export async function scanClaudeHistoryAsync(
+  startDate: Date | null,
+  onProgress?: (done: number) => void,
+  onLine?: () => void,
+  opts: ScanOptions = {}
+): Promise<ScanResult> {
+  const projectsDir = path.join(os.homedir(), '.claude', 'projects');
+  const result = emptyClaudeScan();
+
+  if (!fs.existsSync(projectsDir)) return result;
+
+  let projDirs: string[];
+  try {
+    projDirs = fs.readdirSync(projectsDir);
+  } catch {
+    return result;
+  }
+
+  const judge = new HistoryJudge();
+  const cache = openScanCache(judge, opts);
+  const dedup = emptyScanDedup();
+  // Read the registry ONCE per scan invocation and pass it down (never per line).
+  const canaryVals = safeCanaryScanValues();
+
+  for (const proj of projDirs) {
+    await processClaudeProjectAsync(
+      proj,
+      projectsDir,
+      judge,
+      cache,
+      startDate,
+      result,
+      dedup,
+      canaryVals,
+      onProgress,
+      onLine
+    );
+  }
+
+  cache.close();
+  result.policy = judge.policy(result.unknownInputs ?? {});
   return result;
 }
 
@@ -1550,11 +1867,12 @@ export async function scanClaudeHistoryAsync(
 // Gemini history scanner
 // ---------------------------------------------------------------------------
 
-export function scanGeminiHistory(
+export async function scanGeminiHistory(
   startDate: Date | null,
   onProgress?: (done: number) => void,
-  onLine?: () => void
-): ScanResult {
+  onLine?: () => void,
+  opts: ScanOptions = {}
+): Promise<ScanResult> {
   const canaryVals = safeCanaryScanValues();
   const tmpDir = path.join(os.homedir(), '.gemini', 'tmp');
   const result: ScanResult = {
@@ -1583,7 +1901,8 @@ export function scanGeminiHistory(
     return result;
   }
 
-  const ruleSources = buildRuleSources();
+  const judge = new HistoryJudge();
+  const cache = openScanCache(judge, opts);
 
   for (const slug of slugDirs) {
     const slugPath = path.join(tmpDir, slug);
@@ -1607,27 +1926,25 @@ export function scanGeminiHistory(
 
     let chatFiles: string[];
     try {
-      // Gemini CLI migrated from a single-object `.json` per session to the
-      // current line-delimited `.jsonl`. Read BOTH — reading only `.json`
-      // silently missed every current-format session (cost AND findings),
-      // which is why scan's Gemini cost was $0 while `node9 report` (reads
-      // `.jsonl`) showed it. Prefer `.jsonl` so the dedup keeps it if a
-      // session somehow has both.
-      chatFiles = fs
-        .readdirSync(chatsDir)
-        .filter((f) => f.endsWith('.json') || f.endsWith('.jsonl'))
-        .sort((a, b) => Number(b.endsWith('.jsonl')) - Number(a.endsWith('.jsonl')));
+      chatFiles = geminiChatFiles(chatsDir);
     } catch {
       continue;
     }
 
-    const seenSessions = new Set<string>();
     for (const chatFile of chatFiles) {
       const sessionId = chatFile.replace(/\.jsonl?$/, '');
-      if (seenSessions.has(sessionId)) continue; // same session in both formats
-      seenSessions.add(sessionId);
+      const filePath = path.join(chatsDir, chatFile);
+      const stamp = fileStamp(filePath);
+      if (!fileMayHoldWindow(stamp, startDate)) continue;
       result.filesScanned++;
       onProgress?.(result.filesScanned);
+      const cached = stamp ? cache.get(filePath, stamp, judge, judgeFromFor(startDate)) : null;
+      if (cached) {
+        mergeFileScan(result, cached, dedup, startDate);
+        continue;
+      }
+      const fileResult = emptyScan();
+      const fileDedup = emptyScanDedup();
 
       let raw: string;
       try {
@@ -1667,8 +1984,6 @@ export function scanGeminiHistory(
         continue;
       }
 
-      result.sessions++;
-
       for (const msg of session.messages ?? []) {
         onLine?.();
         // ── User prompt DLP scan ─────────────────────────────────────────
@@ -1687,18 +2002,17 @@ export function scanGeminiHistory(
               projLabel,
               sessionId,
               'gemini',
-              result,
-              dedup,
+              fileResult,
+              fileDedup,
               canaryVals
             );
-            const dlpMatch = scanArgs(scrubDecoys({ text }, decoysHere3));
+            const dlpMatch = secretIn(forLeakScan({ text }, decoysHere3));
             if (dlpMatch) {
-              const k = dlpKey(dlpMatch.patternName, dlpMatch.redactedSample, projLabel);
-              if (!dedup.dlpKeys.has(k)) {
-                dedup.dlpKeys.add(k);
-                result.dlpFindings.push({
-                  patternName: dlpMatch.patternName,
-                  redactedSample: dlpMatch.redactedSample,
+              const k = dlpKey(dlpMatch, projLabel, msg.timestamp ?? '');
+              if (!fileDedup.dlpKeys.has(k)) {
+                fileDedup.dlpKeys.add(k);
+                leakListFor(fileResult, dlpMatch).push({
+                  ...dlpMatch,
                   toolName: 'user-prompt',
                   timestamp: msg.timestamp ?? '',
                   project: projLabel,
@@ -1712,13 +2026,16 @@ export function scanGeminiHistory(
         }
 
         if (msg.type !== 'gemini') continue;
+        if (beforeJudged(judgeFromFor(startDate), msg.timestamp)) continue;
 
-        if (startDate && msg.timestamp && new Date(msg.timestamp) < startDate) continue;
+        const day = dayOf(fileResult, msg.timestamp);
+        if (fileResult.sessions === 0) fileResult.sessions = 1;
 
         if (msg.timestamp) {
-          if (!result.firstDate || msg.timestamp < result.firstDate)
-            result.firstDate = msg.timestamp;
-          if (!result.lastDate || msg.timestamp > result.lastDate) result.lastDate = msg.timestamp;
+          if (!fileResult.firstDate || msg.timestamp < fileResult.firstDate)
+            fileResult.firstDate = msg.timestamp;
+          if (!fileResult.lastDate || msg.timestamp > fileResult.lastDate)
+            fileResult.lastDate = msg.timestamp;
         }
 
         const tokens = msg.tokens;
@@ -1727,20 +2044,28 @@ export function scanGeminiHistory(
           const p = geminiModelPrice(model);
           if (p) {
             const nonCached = Math.max(0, tokens.input - tokens.cached);
-            result.totalCostUSD += nonCached * p.i + tokens.cached * p.cr + tokens.output * p.o;
+            const cost = nonCached * p.i + tokens.cached * p.cr + tokens.output * p.o;
+            fileResult.totalCostUSD += cost;
+            day.costUSD += cost;
+          } else {
+            // `input` already includes the cached part.
+            noteUnpriced(fileResult, day, model, tokens.input + tokens.output);
           }
         }
 
         for (const tc of msg.toolCalls ?? []) {
-          result.totalToolCalls++;
+          fileResult.totalToolCalls++;
+          day.toolCalls++;
           const toolName = tc.name ?? '';
+          countMcpCall(fileResult, toolName, day);
           const toolNameLower = toolName.toLowerCase();
           const input = tc.args ?? {};
 
           sessionCalls.push({ toolName, input, timestamp: msg.timestamp ?? '' });
 
           if (toolNameLower === 'run_shell_command' || toolNameLower === 'shell') {
-            result.bashCalls++;
+            fileResult.bashCalls++;
+            day.bashCalls++;
           }
 
           const rawCmd = String(input.command ?? '').trimStart();
@@ -1754,111 +2079,37 @@ export function scanGeminiHistory(
             projLabel,
             sessionId,
             'gemini',
-            result,
-            dedup,
+            fileResult,
+            fileDedup,
             canaryVals
           );
-          const dlpMatch = scanArgs(scrubDecoys(input, decoysHere4));
-          if (dlpMatch) {
-            const k = dlpKey(dlpMatch.patternName, dlpMatch.redactedSample, projLabel);
-            if (!dedup.dlpKeys.has(k)) {
-              dedup.dlpKeys.add(k);
-              result.dlpFindings.push({
-                patternName: dlpMatch.patternName,
-                redactedSample: dlpMatch.redactedSample,
-                toolName,
-                timestamp: msg.timestamp ?? '',
-                project: projLabel,
-                sessionId,
-                agent: 'gemini',
-              });
-            }
-          }
-
-          // ── AST filesystem-operation detection (gemini) ────────────────
-          let astFsMatched = false;
-          const astRanForBash = isShellShapedTool(toolNameLower, toolInspectionMap);
-          if (astRanForBash) {
-            astFsMatched = pushFsOpAstFinding(
-              String(input.command ?? ''),
+          // One judgement path: the live gate through the forecast entry (fw#399).
+          const judged = await judge.judge(
+            {
+              agent: 'gemini',
               toolName,
               input,
-              msg.timestamp ?? '',
-              projLabel,
+              scrubbed: decoysHere4.length ? scrubDecoys(input, decoysHere4) : undefined,
+              timestamp: msg.timestamp ?? '',
               sessionId,
-              'gemini',
-              result,
-              dedup
-            );
-          }
-
-          let ruleMatched = astFsMatched;
-          for (const source of ruleSources) {
-            const { rule } = source;
-            if (rule.verdict === 'allow') continue;
-            if (!toolMatchesRule(toolNameLower, rule.tool, toolInspectionMap)) continue;
-            if (astRanForBash && rule.name && AST_FS_REGEX_RULES.has(rule.name)) continue;
-            if (!evaluateSmartConditions(input, rule)) continue;
-
-            const inputPreview = preview(input, 120);
-            const k = findingKey(rule.name, inputPreview, projLabel);
-            if (!dedup.findingsKeys.has(k)) {
-              dedup.findingsKeys.add(k);
-              result.findings.push({
-                source,
-                toolName,
-                input,
-                timestamp: msg.timestamp ?? '',
-                project: projLabel,
-                sessionId,
-                agent: 'gemini',
-              });
-            }
-            ruleMatched = true;
-            break;
-          }
-
-          // ── AST shell exec detection (catches eval/bash -c with remote download)
-          const isShellTool = ['bash', 'execute_bash', 'run_shell_command', 'shell'].includes(
-            toolNameLower
+              project: projLabel,
+            },
+            fileResult,
+            fileDedup
           );
-          if (!ruleMatched && isShellTool) {
-            const shellVerdict = detectDangerousShellExec(String(input.command ?? ''));
-            if (shellVerdict) {
-              const astRule: SmartRule = {
-                name: `ast:bash-safe:${shellVerdict}-shell-exec-remote`,
-                tool: 'bash',
-                conditions: [],
-                verdict: shellVerdict,
-                reason: `Shell execution of remote download detected by AST analysis (bash-safe)`,
-              };
-              const inputPreview = preview(input, 120);
-              const k = findingKey(astRule.name, inputPreview, projLabel);
-              if (!dedup.findingsKeys.has(k)) {
-                dedup.findingsKeys.add(k);
-                result.findings.push({
-                  source: {
-                    shieldName: 'bash-safe',
-                    shieldLabel: 'bash-safe (AST)',
-                    sourceType: 'shield',
-                    rule: astRule,
-                  },
-                  toolName,
-                  input,
-                  timestamp: msg.timestamp ?? '',
-                  project: projLabel,
-                  sessionId,
-                  agent: 'gemini',
-                });
-              }
-            }
-          }
+          addUnknown(day, judged.verdict.unknown);
         }
       }
-      result.loopFindings.push(...detectLoops(sessionCalls, projLabel, sessionId, 'gemini'));
+      fileResult.loopFindings.push(...detectLoops(sessionCalls, projLabel, sessionId, 'gemini'));
+      if (stamp) cache.put(filePath, stamp, 'gemini', fileResult, judge, judgeFromFor(startDate));
+      mergeFileScan(result, fileResult, dedup, startDate);
+      // A turn of the event loop per file: Ctrl-C can then flush the cache.
+      await yieldTick();
     }
   }
 
+  cache.close();
+  result.policy = judge.policy(result.unknownInputs ?? {});
   return result;
 }
 
@@ -1902,11 +2153,12 @@ function antigravityTranscriptPath(convPath: string): string | null {
   return null;
 }
 
-export function scanAntigravityHistory(
+export async function scanAntigravityHistory(
   startDate: Date | null,
   onProgress?: (done: number) => void,
-  onLine?: () => void
-): ScanResult {
+  onLine?: () => void,
+  opts: ScanOptions = {}
+): Promise<ScanResult> {
   const canaryVals = safeCanaryScanValues();
   const result: ScanResult = {
     filesScanned: 0,
@@ -1928,7 +2180,8 @@ export function scanAntigravityHistory(
   const brainDirs = antigravityBrainDirs();
   if (brainDirs.length === 0) return result;
 
-  const ruleSources = buildRuleSources();
+  const judge = new HistoryJudge();
+  const cache = openScanCache(judge, opts);
 
   for (const brainDir of brainDirs) {
     let convDirs: string[];
@@ -1949,8 +2202,19 @@ export function scanAntigravityHistory(
       const transcriptFile = antigravityTranscriptPath(convPath);
       if (!transcriptFile) continue;
 
+      const stamp = fileStamp(transcriptFile);
+      if (!fileMayHoldWindow(stamp, startDate)) continue;
       result.filesScanned++;
       onProgress?.(result.filesScanned);
+      const cached = stamp
+        ? cache.get(transcriptFile, stamp, judge, judgeFromFor(startDate))
+        : null;
+      if (cached) {
+        mergeFileScan(result, cached, dedup, startDate);
+        continue;
+      }
+      const fileResult = emptyScan();
+      const fileDedup = emptyScanDedup();
 
       let raw: string;
       try {
@@ -1970,8 +2234,6 @@ export function scanAntigravityHistory(
         timestamp: string;
       }> = [];
 
-      result.sessions++;
-
       for (const line of raw.split('\n')) {
         if (!line.trim()) continue;
         onLine?.();
@@ -1984,7 +2246,9 @@ export function scanAntigravityHistory(
         }
 
         const timestamp = step.created_at ?? '';
-        if (startDate && timestamp && new Date(timestamp) < startDate) continue;
+        if (beforeJudged(judgeFromFor(startDate), timestamp || undefined)) continue;
+        const day = dayOf(fileResult, timestamp || undefined);
+        if (fileResult.sessions === 0) fileResult.sessions = 1;
 
         // ── User prompt DLP scan ─────────────────────────────────────────
         if (step.type === 'USER_INPUT') {
@@ -1997,18 +2261,17 @@ export function scanAntigravityHistory(
               projLabel,
               sessionId,
               'antigravity',
-              result,
-              dedup,
+              fileResult,
+              fileDedup,
               canaryVals
             );
-            const dlpMatch = scanArgs(scrubDecoys({ text }, decoysHere5));
+            const dlpMatch = secretIn(forLeakScan({ text }, decoysHere5));
             if (dlpMatch) {
-              const k = dlpKey(dlpMatch.patternName, dlpMatch.redactedSample, projLabel);
-              if (!dedup.dlpKeys.has(k)) {
-                dedup.dlpKeys.add(k);
-                result.dlpFindings.push({
-                  patternName: dlpMatch.patternName,
-                  redactedSample: dlpMatch.redactedSample,
+              const k = dlpKey(dlpMatch, projLabel, timestamp);
+              if (!fileDedup.dlpKeys.has(k)) {
+                fileDedup.dlpKeys.add(k);
+                leakListFor(fileResult, dlpMatch).push({
+                  ...dlpMatch,
                   toolName: 'user-prompt',
                   timestamp,
                   project: projLabel,
@@ -2024,13 +2287,17 @@ export function scanAntigravityHistory(
         if (!Array.isArray(step.tool_calls) || step.tool_calls.length === 0) continue;
 
         if (timestamp) {
-          if (!result.firstDate || timestamp < result.firstDate) result.firstDate = timestamp;
-          if (!result.lastDate || timestamp > result.lastDate) result.lastDate = timestamp;
+          if (!fileResult.firstDate || timestamp < fileResult.firstDate)
+            fileResult.firstDate = timestamp;
+          if (!fileResult.lastDate || timestamp > fileResult.lastDate)
+            fileResult.lastDate = timestamp;
         }
 
         for (const tc of step.tool_calls) {
-          result.totalToolCalls++;
+          fileResult.totalToolCalls++;
+          day.toolCalls++;
           const toolName = tc.name ?? '';
+          countMcpCall(fileResult, toolName, day);
           const toolNameLower = toolName.toLowerCase();
           // Normalise agy's arg shape (CommandLine/Cwd → command/cwd) so
           // DLP, AST and smart-rule evaluation see Claude vocabulary —
@@ -2039,9 +2306,11 @@ export function scanAntigravityHistory(
 
           sessionCalls.push({ toolName, input, timestamp });
 
-          const isShellTool = toolNameLower === 'run_command';
+          const shellInput = resolveShellInput(toolNameLower, input, toolInspectionMap);
+          const isShellTool = shellInput.kind === 'shell';
           if (isShellTool) {
-            result.bashCalls++;
+            fileResult.bashCalls++;
+            day.bashCalls++;
             const cwd = String(input.cwd ?? '');
             if (cwd && projLabel === conv.slice(0, 8)) {
               projLabel = stripTerminalEscapes(cwd).replace(os.homedir(), '~').slice(0, 40);
@@ -2059,110 +2328,42 @@ export function scanAntigravityHistory(
             projLabel,
             sessionId,
             'antigravity',
-            result,
-            dedup,
+            fileResult,
+            fileDedup,
             canaryVals
           );
-          const dlpMatch = scanArgs(scrubDecoys(input, decoysHere6));
-          if (dlpMatch) {
-            const k = dlpKey(dlpMatch.patternName, dlpMatch.redactedSample, projLabel);
-            if (!dedup.dlpKeys.has(k)) {
-              dedup.dlpKeys.add(k);
-              result.dlpFindings.push({
-                patternName: dlpMatch.patternName,
-                redactedSample: dlpMatch.redactedSample,
-                toolName,
-                timestamp,
-                project: projLabel,
-                sessionId,
-                agent: 'antigravity',
-              });
-            }
-          }
-
-          // ── AST filesystem-operation detection ─────────────────────────
-          let astFsMatched = false;
-          if (isShellTool) {
-            astFsMatched = pushFsOpAstFinding(
-              String(input.command ?? ''),
+          // One judgement path: the live gate through the forecast entry (fw#399).
+          const judged = await judge.judge(
+            {
+              agent: 'antigravity',
               toolName,
               input,
-              timestamp,
-              projLabel,
+              scrubbed: decoysHere6.length ? scrubDecoys(input, decoysHere6) : undefined,
+              timestamp: timestamp,
               sessionId,
-              'antigravity',
-              result,
-              dedup
-            );
-          }
-
-          let ruleMatched = astFsMatched;
-          for (const source of ruleSources) {
-            const { rule } = source;
-            if (rule.verdict === 'allow') continue;
-            // Rules target Claude vocabulary ('bash') — match the
-            // canonical name for the shell tool, the native name otherwise.
-            const ruleToolName = isShellTool ? 'bash' : toolNameLower;
-            if (rule.tool && !matchesPattern(ruleToolName, rule.tool)) continue;
-            if (isShellTool && rule.name && AST_FS_REGEX_RULES.has(rule.name)) continue;
-            if (!evaluateSmartConditions(input, rule)) continue;
-
-            const inputPreview = preview(input, 120);
-            const k = findingKey(rule.name, inputPreview, projLabel);
-            if (!dedup.findingsKeys.has(k)) {
-              dedup.findingsKeys.add(k);
-              result.findings.push({
-                source,
-                toolName,
-                input,
-                timestamp,
-                project: projLabel,
-                sessionId,
-                agent: 'antigravity',
-              });
-            }
-            ruleMatched = true;
-            break;
-          }
-
-          // ── AST shell exec detection (eval/bash -c with remote download)
-          if (!ruleMatched && isShellTool) {
-            const shellVerdict = detectDangerousShellExec(String(input.command ?? ''));
-            if (shellVerdict) {
-              const astRule: SmartRule = {
-                name: `ast:bash-safe:${shellVerdict}-shell-exec-remote`,
-                tool: 'bash',
-                conditions: [],
-                verdict: shellVerdict,
-                reason: `Shell execution of remote download detected by AST analysis (bash-safe)`,
-              };
-              const inputPreview = preview(input, 120);
-              const k = findingKey(astRule.name, inputPreview, projLabel);
-              if (!dedup.findingsKeys.has(k)) {
-                dedup.findingsKeys.add(k);
-                result.findings.push({
-                  source: {
-                    shieldName: 'bash-safe',
-                    shieldLabel: 'bash-safe (AST)',
-                    sourceType: 'shield',
-                    rule: astRule,
-                  },
-                  toolName,
-                  input,
-                  timestamp,
-                  project: projLabel,
-                  sessionId,
-                  agent: 'antigravity',
-                });
-              }
-            }
-          }
+              project: projLabel,
+              cwd:
+                typeof input.cwd === 'string' && path.isAbsolute(input.cwd) ? input.cwd : undefined,
+            },
+            fileResult,
+            fileDedup
+          );
+          addUnknown(day, judged.verdict.unknown);
         }
       }
-      result.loopFindings.push(...detectLoops(sessionCalls, projLabel, sessionId, 'antigravity'));
+      fileResult.loopFindings.push(
+        ...detectLoops(sessionCalls, projLabel, sessionId, 'antigravity')
+      );
+      if (stamp)
+        cache.put(transcriptFile, stamp, 'antigravity', fileResult, judge, judgeFromFor(startDate));
+      mergeFileScan(result, fileResult, dedup, startDate);
+      // A turn of the event loop per file: Ctrl-C can then flush the cache.
+      await yieldTick();
     }
   }
 
+  cache.close();
+  result.policy = judge.policy(result.unknownInputs ?? {});
   return result;
 }
 
@@ -2190,11 +2391,12 @@ interface CopilotEvent {
   };
 }
 
-export function scanCopilotHistory(
+export async function scanCopilotHistory(
   startDate: Date | null,
   onProgress?: (done: number) => void,
-  onLine?: () => void
-): ScanResult {
+  onLine?: () => void,
+  opts: ScanOptions = {}
+): Promise<ScanResult> {
   const canaryVals = safeCanaryScanValues();
   const sessionDir = path.join(os.homedir(), '.copilot', 'session-state');
   const result: ScanResult = {
@@ -2223,14 +2425,24 @@ export function scanCopilotHistory(
     return result;
   }
 
-  const ruleSources = buildRuleSources();
+  const judge = new HistoryJudge();
+  const cache = openScanCache(judge, opts);
 
   for (const sessionId of sessionIds) {
     const eventsPath = path.join(sessionDir, sessionId, 'events.jsonl');
     if (!fs.existsSync(eventsPath)) continue;
 
+    const stamp = fileStamp(eventsPath);
+    if (!fileMayHoldWindow(stamp, startDate)) continue;
     result.filesScanned++;
     onProgress?.(result.filesScanned);
+    const cached = stamp ? cache.get(eventsPath, stamp, judge, judgeFromFor(startDate)) : null;
+    if (cached) {
+      mergeFileScan(result, cached, dedup, startDate);
+      continue;
+    }
+    const fileResult = emptyScan();
+    const fileDedup = emptyScanDedup();
 
     let raw: string;
     try {
@@ -2240,13 +2452,12 @@ export function scanCopilotHistory(
     }
 
     let projLabel = sessionId.slice(0, 8);
+    let sessionCwd: string | undefined;
     const sessionCalls: Array<{
       toolName: string;
       input: Record<string, unknown>;
       timestamp: string;
     }> = [];
-
-    result.sessions++;
 
     // Cost via the SHARED parseCopilotSession — the same function the upload
     // path uses, so scan agrees with report and the cloud instead of inventing
@@ -2263,8 +2474,9 @@ export function scanCopilotHistory(
     // Windowed per row date, matching the Codex fix: rows carry their own
     // `date`, so no session-level guard is needed here.
     for (const row of parseCopilotSession(raw.split('\n'))) {
-      if (startDate && row.date && new Date(row.date) < startDate) continue;
-      result.totalCostUSD += row.costUSD;
+      if (beforeJudged(judgeFromFor(startDate), row.date || undefined)) continue;
+      fileResult.totalCostUSD += row.costUSD;
+      dayOf(fileResult, row.date || undefined, false).costUSD += row.costUSD;
     }
 
     for (const line of raw.split('\n')) {
@@ -2285,11 +2497,14 @@ export function scanCopilotHistory(
         const cwd = ev.data?.context?.cwd;
         if (typeof cwd === 'string' && cwd) {
           projLabel = stripTerminalEscapes(cwd).replace(os.homedir(), '~').slice(0, 40);
+          if (path.isAbsolute(cwd)) sessionCwd = cwd;
         }
         continue;
       }
 
-      if (startDate && timestamp && new Date(timestamp) < startDate) continue;
+      if (beforeJudged(judgeFromFor(startDate), timestamp || undefined)) continue;
+      const day = dayOf(fileResult, timestamp || undefined);
+      if (fileResult.sessions === 0) fileResult.sessions = 1;
 
       // ── User prompt DLP scan ─────────────────────────────────────────
       if (ev.type === 'user.message') {
@@ -2302,18 +2517,17 @@ export function scanCopilotHistory(
             projLabel,
             sessionId,
             'copilot',
-            result,
-            dedup,
+            fileResult,
+            fileDedup,
             canaryVals
           );
-          const dlpMatch = scanArgs(scrubDecoys({ text }, decoysHere7));
+          const dlpMatch = secretIn(forLeakScan({ text }, decoysHere7));
           if (dlpMatch) {
-            const k = dlpKey(dlpMatch.patternName, dlpMatch.redactedSample, projLabel);
-            if (!dedup.dlpKeys.has(k)) {
-              dedup.dlpKeys.add(k);
-              result.dlpFindings.push({
-                patternName: dlpMatch.patternName,
-                redactedSample: dlpMatch.redactedSample,
+            const k = dlpKey(dlpMatch, projLabel, timestamp);
+            if (!fileDedup.dlpKeys.has(k)) {
+              fileDedup.dlpKeys.add(k);
+              leakListFor(fileResult, dlpMatch).push({
+                ...dlpMatch,
                 toolName: 'user-prompt',
                 timestamp,
                 project: projLabel,
@@ -2332,15 +2546,23 @@ export function scanCopilotHistory(
       const toolNameLower = toolName.toLowerCase();
       const input = (ev.data?.arguments ?? {}) as Record<string, unknown>;
 
-      result.totalToolCalls++;
+      fileResult.totalToolCalls++;
+      day.toolCalls++;
+      countMcpCall(fileResult, toolName, day);
       sessionCalls.push({ toolName, input, timestamp });
 
-      const isShellTool = isShellShapedTool(toolNameLower, toolInspectionMap);
-      if (isShellTool) result.bashCalls++;
+      const shellInput = resolveShellInput(toolNameLower, input, toolInspectionMap);
+      const isShellTool = shellInput.kind === 'shell';
+      if (isShellTool) {
+        fileResult.bashCalls++;
+        day.bashCalls++;
+      }
 
       if (timestamp) {
-        if (!result.firstDate || timestamp < result.firstDate) result.firstDate = timestamp;
-        if (!result.lastDate || timestamp > result.lastDate) result.lastDate = timestamp;
+        if (!fileResult.firstDate || timestamp < fileResult.firstDate)
+          fileResult.firstDate = timestamp;
+        if (!fileResult.lastDate || timestamp > fileResult.lastDate)
+          fileResult.lastDate = timestamp;
       }
 
       const rawCmd = String(input.command ?? '').trimStart();
@@ -2353,105 +2575,36 @@ export function scanCopilotHistory(
         projLabel,
         sessionId,
         'copilot',
-        result,
-        dedup,
+        fileResult,
+        fileDedup,
         canaryVals
       );
-      const dlpMatch = scanArgs(scrubDecoys(input, decoysHere8));
-      if (dlpMatch) {
-        const k = dlpKey(dlpMatch.patternName, dlpMatch.redactedSample, projLabel);
-        if (!dedup.dlpKeys.has(k)) {
-          dedup.dlpKeys.add(k);
-          result.dlpFindings.push({
-            patternName: dlpMatch.patternName,
-            redactedSample: dlpMatch.redactedSample,
-            toolName,
-            timestamp,
-            project: projLabel,
-            sessionId,
-            agent: 'copilot',
-          });
-        }
-      }
-
-      // ── AST filesystem-operation detection ───────────────────────────
-      let astFsMatched = false;
-      if (isShellTool) {
-        astFsMatched = pushFsOpAstFinding(
-          String(input.command ?? ''),
+      // One judgement path: the live gate through the forecast entry (fw#399).
+      const judged = await judge.judge(
+        {
+          agent: 'copilot',
           toolName,
           input,
-          timestamp,
-          projLabel,
+          scrubbed: decoysHere8.length ? scrubDecoys(input, decoysHere8) : undefined,
+          timestamp: timestamp,
           sessionId,
-          'copilot',
-          result,
-          dedup
-        );
-      }
-
-      let ruleMatched = astFsMatched;
-      for (const source of ruleSources) {
-        const { rule } = source;
-        if (rule.verdict === 'allow') continue;
-        if (!toolMatchesRule(toolNameLower, rule.tool, toolInspectionMap)) continue;
-        if (isShellTool && rule.name && AST_FS_REGEX_RULES.has(rule.name)) continue;
-        if (!evaluateSmartConditions(input, rule)) continue;
-
-        const inputPreview = preview(input, 120);
-        const k = findingKey(rule.name, inputPreview, projLabel);
-        if (!dedup.findingsKeys.has(k)) {
-          dedup.findingsKeys.add(k);
-          result.findings.push({
-            source,
-            toolName,
-            input,
-            timestamp,
-            project: projLabel,
-            sessionId,
-            agent: 'copilot',
-          });
-        }
-        ruleMatched = true;
-        break;
-      }
-
-      // ── AST shell exec detection (eval/bash -c with remote download) ──
-      if (!ruleMatched && isShellTool) {
-        const shellVerdict = detectDangerousShellExec(String(input.command ?? ''));
-        if (shellVerdict) {
-          const astRule: SmartRule = {
-            name: `ast:bash-safe:${shellVerdict}-shell-exec-remote`,
-            tool: 'bash',
-            conditions: [],
-            verdict: shellVerdict,
-            reason: `Shell execution of remote download detected by AST analysis (bash-safe)`,
-          };
-          const inputPreview = preview(input, 120);
-          const k = findingKey(astRule.name, inputPreview, projLabel);
-          if (!dedup.findingsKeys.has(k)) {
-            dedup.findingsKeys.add(k);
-            result.findings.push({
-              source: {
-                shieldName: 'bash-safe',
-                shieldLabel: 'bash-safe (AST)',
-                sourceType: 'shield',
-                rule: astRule,
-              },
-              toolName,
-              input,
-              timestamp,
-              project: projLabel,
-              sessionId,
-              agent: 'copilot',
-            });
-          }
-        }
-      }
+          project: projLabel,
+          cwd: sessionCwd,
+        },
+        fileResult,
+        fileDedup
+      );
+      addUnknown(day, judged.verdict.unknown);
     }
-    result.loopFindings.push(...detectLoops(sessionCalls, projLabel, sessionId, 'copilot'));
+    fileResult.loopFindings.push(...detectLoops(sessionCalls, projLabel, sessionId, 'copilot'));
+    if (stamp) cache.put(eventsPath, stamp, 'copilot', fileResult, judge, judgeFromFor(startDate));
+    mergeFileScan(result, fileResult, dedup, startDate);
+    // A turn of the event loop per file: Ctrl-C can then flush the cache.
+    await yieldTick();
   }
 
+  cache.close();
+  result.policy = judge.policy(result.unknownInputs ?? {});
   return result;
 }
 
@@ -2459,11 +2612,12 @@ export function scanCopilotHistory(
 // Codex history scanner
 // ---------------------------------------------------------------------------
 
-export function scanCodexHistory(
+export async function scanCodexHistory(
   startDate: Date | null,
   onProgress?: (done: number) => void,
-  onLine?: () => void
-): ScanResult {
+  onLine?: () => void,
+  opts: ScanOptions = {}
+): Promise<ScanResult> {
   const canaryVals = safeCanaryScanValues();
   const result: ScanResult = {
     filesScanned: 0,
@@ -2484,11 +2638,21 @@ export function scanCodexHistory(
 
   const jsonlFiles = listCodexSessionFiles();
 
-  const ruleSources = buildRuleSources();
+  const judge = new HistoryJudge();
+  const cache = openScanCache(judge, opts);
 
   for (const filePath of jsonlFiles) {
+    const stamp = fileStamp(filePath);
+    if (!fileMayHoldWindow(stamp, startDate)) continue;
     result.filesScanned++;
     onProgress?.(result.filesScanned);
+    const cached = stamp ? cache.get(filePath, stamp, judge, judgeFromFor(startDate)) : null;
+    if (cached) {
+      mergeFileScan(result, cached, dedup, startDate);
+      continue;
+    }
+    const fileResult = emptyScan();
+    const fileDedup = emptyScanDedup();
 
     let lines: string[];
     try {
@@ -2500,7 +2664,7 @@ export function scanCodexHistory(
     let sessionId = '';
     let startTime = '';
     let projLabel = '';
-    result.sessions++;
+    let sessionCwd: string | undefined;
 
     const sessionCalls: Array<{
       toolName: string;
@@ -2525,6 +2689,7 @@ export function scanCodexHistory(
         startTime = String(payload['timestamp'] ?? '');
         const cwd = String(payload['cwd'] ?? '');
         projLabel = stripTerminalEscapes(cwd.replace(os.homedir(), '~')).slice(0, 40);
+        if (path.isAbsolute(cwd)) sessionCwd = cwd;
         continue;
       }
 
@@ -2539,18 +2704,17 @@ export function scanCodexHistory(
             projLabel,
             sessionId,
             'codex',
-            result,
-            dedup,
+            fileResult,
+            fileDedup,
             canaryVals
           );
-          const dlpMatch = scanArgs(scrubDecoys({ text }, decoysHere9));
+          const dlpMatch = secretIn(forLeakScan({ text }, decoysHere9));
           if (dlpMatch) {
-            const k = dlpKey(dlpMatch.patternName, dlpMatch.redactedSample, projLabel);
-            if (!dedup.dlpKeys.has(k)) {
-              dedup.dlpKeys.add(k);
-              result.dlpFindings.push({
-                patternName: dlpMatch.patternName,
-                redactedSample: dlpMatch.redactedSample,
+            const k = dlpKey(dlpMatch, projLabel, entry.timestamp ?? startTime);
+            if (!fileDedup.dlpKeys.has(k)) {
+              fileDedup.dlpKeys.add(k);
+              leakListFor(fileResult, dlpMatch).push({
+                ...dlpMatch,
                 toolName: 'user-prompt',
                 timestamp: entry.timestamp ?? startTime,
                 project: projLabel,
@@ -2567,15 +2731,23 @@ export function scanCodexHistory(
       if (payload['type'] !== 'function_call') continue;
 
       const ts = startTime;
-      if (startDate && ts && new Date(ts) < startDate) continue;
+      // The call's own clock when the line carries one (fw#399 review), the
+      // session start otherwise; the judged span and the day buckets both use
+      // it, so a cached and a cold run agree (fw#406 review).
+      const callTs = typeof entry.timestamp === 'string' ? entry.timestamp : ts;
+      if (beforeJudged(judgeFromFor(startDate), callTs || undefined)) continue;
+      const day = dayOf(fileResult, callTs || undefined);
+      if (fileResult.sessions === 0) fileResult.sessions = 1;
 
       if (ts) {
-        if (!result.firstDate || ts < result.firstDate) result.firstDate = ts;
-        if (!result.lastDate || ts > result.lastDate) result.lastDate = ts;
+        if (!fileResult.firstDate || ts < fileResult.firstDate) fileResult.firstDate = ts;
+        if (!fileResult.lastDate || ts > fileResult.lastDate) fileResult.lastDate = ts;
       }
 
-      result.totalToolCalls++;
+      fileResult.totalToolCalls++;
+      day.toolCalls++;
       const toolName = String(payload['name'] ?? '');
+      countMcpCall(fileResult, toolName, day);
       const toolNameLower = toolName.toLowerCase();
 
       let input: Record<string, unknown> = {};
@@ -2591,7 +2763,8 @@ export function scanCodexHistory(
       sessionCalls.push({ toolName, input, timestamp: ts });
 
       if (toolNameLower === 'exec_command' || toolNameLower === 'shell') {
-        result.bashCalls++;
+        fileResult.bashCalls++;
+        day.bashCalls++;
       }
 
       const rawCmd = String(input['command'] ?? '').trimStart();
@@ -2604,110 +2777,46 @@ export function scanCodexHistory(
         projLabel,
         sessionId,
         'codex',
-        result,
-        dedup,
+        fileResult,
+        fileDedup,
         canaryVals
       );
-      const dlpMatch = scanArgs(scrubDecoys(input, decoysHere10));
-      if (dlpMatch) {
-        const k = dlpKey(dlpMatch.patternName, dlpMatch.redactedSample, projLabel);
-        if (!dedup.dlpKeys.has(k)) {
-          dedup.dlpKeys.add(k);
-          result.dlpFindings.push({
-            patternName: dlpMatch.patternName,
-            redactedSample: dlpMatch.redactedSample,
-            toolName,
-            timestamp: ts,
-            project: projLabel,
-            sessionId,
-            agent: 'codex',
-          });
-        }
-      }
-
-      // ── AST filesystem-operation detection (codex) ─────────────────────
-      let astFsMatched = false;
-      const astRanForBash = isShellShapedTool(toolNameLower, toolInspectionMap);
-      if (astRanForBash) {
-        astFsMatched = pushFsOpAstFinding(
-          String(input['command'] ?? ''),
+      // One judgement path: the live gate through the forecast entry (fw#399).
+      const judged = await judge.judge(
+        {
+          agent: 'codex',
           toolName,
           input,
-          ts,
-          projLabel,
+          scrubbed: decoysHere10.length ? scrubDecoys(input, decoysHere10) : undefined,
+          // The window filter uses the session start (ts); the gate's clock
+          // (loop window, taint expiry) is the call's own time when the line
+          // carries one.
+          timestamp: callTs,
           sessionId,
-          'codex',
-          result,
-          dedup
-        );
-      }
-
-      let ruleMatched = astFsMatched;
-      for (const source of ruleSources) {
-        const { rule } = source;
-        if (rule.verdict === 'allow') continue;
-        if (rule.tool && !toolMatchesRule(toolNameLower, rule.tool, toolInspectionMap)) continue;
-        if (astRanForBash && rule.name && AST_FS_REGEX_RULES.has(rule.name)) continue;
-        if (!evaluateSmartConditions(input, rule)) continue;
-
-        const inputPreview = preview(input, 120);
-        const k = findingKey(rule.name, inputPreview, projLabel);
-        if (!dedup.findingsKeys.has(k)) {
-          dedup.findingsKeys.add(k);
-          result.findings.push({
-            source,
-            toolName,
-            input,
-            timestamp: ts,
-            project: projLabel,
-            sessionId,
-            agent: 'codex',
-          });
-        }
-        ruleMatched = true;
-        break;
-      }
-
-      if (!ruleMatched && (toolNameLower === 'exec_command' || toolNameLower === 'shell')) {
-        const shellVerdict = detectDangerousShellExec(String(input['command'] ?? ''));
-        if (shellVerdict) {
-          const astRule: SmartRule = {
-            name: `ast:bash-safe:${shellVerdict}-shell-exec-remote`,
-            tool: 'bash',
-            conditions: [],
-            verdict: shellVerdict,
-            reason: `Shell execution of remote download detected by AST analysis (bash-safe)`,
-          };
-          const inputPreview = preview(input, 120);
-          const k = findingKey(astRule.name, inputPreview, projLabel);
-          if (!dedup.findingsKeys.has(k)) {
-            dedup.findingsKeys.add(k);
-            result.findings.push({
-              source: {
-                shieldName: 'bash-safe',
-                shieldLabel: 'bash-safe (AST)',
-                sourceType: 'shield',
-                rule: astRule,
-              },
-              toolName,
-              input,
-              timestamp: ts,
-              project: projLabel,
-              sessionId,
-              agent: 'codex',
-            });
-          }
-        }
-      }
+          project: projLabel,
+          cwd: sessionCwd,
+        },
+        fileResult,
+        fileDedup
+      );
+      addUnknown(day, judged.verdict.unknown);
     }
 
-    for (const event of codexUsageInWindow(parseCodexUsage(lines), startDate)) {
-      result.totalCostUSD += event.costUSD;
+    for (const event of parseCodexUsage(lines).events) {
+      if (beforeJudged(judgeFromFor(startDate), event.timestamp || undefined)) continue;
+      fileResult.totalCostUSD += event.costUSD;
+      dayOf(fileResult, event.timestamp || undefined, false).costUSD += event.costUSD;
     }
 
-    result.loopFindings.push(...detectLoops(sessionCalls, projLabel, sessionId, 'codex'));
+    fileResult.loopFindings.push(...detectLoops(sessionCalls, projLabel, sessionId, 'codex'));
+    if (stamp) cache.put(filePath, stamp, 'codex', fileResult, judge, judgeFromFor(startDate));
+    mergeFileScan(result, fileResult, dedup, startDate);
+    // A turn of the event loop per file: Ctrl-C can then flush the cache.
+    await yieldTick();
   }
 
+  cache.close();
+  result.policy = judge.policy(result.unknownInputs ?? {});
   return result;
 }
 
@@ -2731,14 +2840,13 @@ function scanShellConfig(): DlpFinding[] {
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith('#')) continue;
-      const dlpMatch = scanArgs({ text: trimmed });
+      const dlpMatch = secretIn(scrubLocalDefaultDbUrls({ text: trimmed }));
       if (!dlpMatch) continue;
-      const k = dlpKey(dlpMatch.patternName, dlpMatch.redactedSample, shortPath);
+      const k = dlpKey(dlpMatch, shortPath);
       if (!seen.has(k)) {
         seen.add(k);
         findings.push({
-          patternName: dlpMatch.patternName,
-          redactedSample: dlpMatch.redactedSample,
+          ...dlpMatch,
           toolName: 'shell-config',
           timestamp: '',
           project: shortPath,
@@ -2760,7 +2868,13 @@ function mergeScans(a: ScanResult, b: ScanResult): ScanResult {
     totalToolCalls: a.totalToolCalls + b.totalToolCalls,
     bashCalls: a.bashCalls + b.bashCalls,
     findings: [...a.findings, ...b.findings],
+    ...((a.notedFindings || b.notedFindings) && {
+      notedFindings: [...(a.notedFindings ?? []), ...(b.notedFindings ?? [])],
+    }),
     dlpFindings: [...a.dlpFindings, ...b.dlpFindings],
+    ...((a.possibleSecrets || b.possibleSecrets) && {
+      possibleSecrets: [...(a.possibleSecrets ?? []), ...(b.possibleSecrets ?? [])],
+    }),
     canaryFindings: [...a.canaryFindings, ...b.canaryFindings],
     loopFindings: [...a.loopFindings, ...b.loopFindings],
     totalCostUSD: a.totalCostUSD + b.totalCostUSD,
@@ -2768,12 +2882,39 @@ function mergeScans(a: ScanResult, b: ScanResult): ScanResult {
     lastDate: lastDates.length ? lastDates.sort().at(-1)! : null,
     sessionsWithEarlySecrets: a.sessionsWithEarlySecrets + b.sessionsWithEarlySecrets,
     perSession: [...a.perSession, ...b.perSession],
+    ...((a.policy ?? b.policy) && { policy: mergePolicy(a.policy, b.policy) }),
+    mcpCalls: (a.mcpCalls ?? 0) + (b.mcpCalls ?? 0),
+    mcpByServer: mergeCounts(a.mcpByServer, b.mcpByServer),
+    unknownInputs: mergeCounts(a.unknownInputs, b.unknownInputs),
+    ...((a.unpricedTokens || b.unpricedTokens) && {
+      unpricedTokens: mergeCounts(a.unpricedTokens, b.unpricedTokens),
+    }),
   };
+}
+
+function mergeCounts(
+  a: Record<string, number> | undefined,
+  b: Record<string, number> | undefined
+): Record<string, number> {
+  const out: Record<string, number> = { ...(a ?? {}) };
+  for (const [k, v] of Object.entries(b ?? {})) out[k] = (out[k] ?? 0) + v;
+  return out;
+}
+
+function mergePolicy(a: ScanPolicy | undefined, b: ScanPolicy | undefined): ScanPolicy {
+  const base = (a ?? b)!;
+  const unknownInputs = { ...base.unknownInputs };
+  for (const [k, v] of Object.entries((a && b ? b : undefined)?.unknownInputs ?? {}))
+    unknownInputs[k] = (unknownInputs[k] ?? 0) + v;
+  return { ...base, unknownInputs };
 }
 
 // ---------------------------------------------------------------------------
 // Display helpers
 // ---------------------------------------------------------------------------
+
+/** How many let-through calls the full list shows for one check. */
+const NOTED_EXAMPLES = 10;
 
 function verdictIcon(verdict: string): string {
   return verdict === 'block' ? '🛑' : '👁 ';
@@ -2790,7 +2931,9 @@ export function printFindingRow(
   // (see Credential Leaks section) so all finding rows look symmetric.
   const stale = isStaleFinding(f.timestamp);
   const ts = f.timestamp ? chalk.dim(fmtTs(f.timestamp) + '  ') : '';
-  const proj = chalk.dim(f.project.slice(0, 22).padEnd(22) + '  ');
+  // The repository the call ran in beats the session's project slug when known.
+  const where = drillDown && f.repo ? f.repo : f.project;
+  const proj = chalk.dim(where.slice(0, 22).padEnd(22) + '  ');
   const agentLabel = agentBadgeText(f.agent);
   const agentBadge = stale ? chalk.dim(agentLabel) : chalk[agentColorName(f.agent)](agentLabel);
   // FindingRef.command is already the preview; fullCommand is the untruncated form.
@@ -2805,6 +2948,13 @@ export function printFindingRow(
   const sessionSuffix =
     showSessionId && f.sessionId ? chalk.dim(`  → ${f.sessionId.slice(0, 8)}`) : '';
   console.log(`      ${ts}${proj}${agentBadge}${cmd}${sessionSuffix}`);
+  // The full list says why this one call: the sentence the hook shows.
+  if (drillDown && f.reason) console.log(chalk.dim(`        why: ${oneLine(f.reason)}`));
+}
+
+/** A reason on one line: the hook's text may hold line breaks. */
+function oneLine(text: string): string {
+  return stripTerminalEscapes(text).replace(/\s+/g, ' ').trim();
 }
 
 function printRuleGroup(
@@ -2841,20 +2991,12 @@ function printRuleGroup(
 // Compact scorecard renderer (--compact)
 // ---------------------------------------------------------------------------
 
-/**
- * Strip the verdict prefix and shield namespace from a rule name and
- * format it for display in a compact callout.
- *   "shield:k8s:block-helm-uninstall" → "helm uninstall"
- *   "block-read-aws"                  → "read aws"
- *   "review-force-push"               → "force-push"
- */
-function compactRuleLabel(name: string): string {
-  // Strip shield: prefix (and any nested shield label)
-  let label = name.replace(/^shield:[^:]+:/, '');
-  // Strip verdict prefix
-  label = label.replace(/^(block|review|allow)-/, '');
-  // Light cleanup — collapse double-dashes if any
-  return label.replace(/-+/g, '-');
+/** The first `n` rows of a verdict on one line, in plain words. */
+function plainRowList(summary: ScanSummary, verdict: 'block' | 'review', n: number): string {
+  return plainRows(summary.sections, verdict)
+    .slice(0, n)
+    .map((r) => (r.count > 1 ? `${r.label} ×${r.count}` : r.label))
+    .join(', ');
 }
 
 export interface CompactInput {
@@ -2868,6 +3010,13 @@ export interface CompactInput {
   blastExposures: number;
   blockedCount: number;
   reviewCount: number;
+  /** The add-ons installed now and what the checks found for them: the
+   *  "Installed add-ons" band. Absent = no band: snapshot fixtures omit it
+   *  and stay hermetic (no config read during a render). */
+  addons?: AddonStanding;
+  /** Installs in history that could not be checked against the
+   *  malicious-package list; a line of its own above the band. */
+  historyPackages?: HistoryPackages | null;
   /** Shields the gate is ACTUALLY enforcing right now — read off
    *  `getConfig().policy.appliedShields` (the apply loop's own testimony,
    *  N6). Renderers use it to phrase recommendations: an enabled shield
@@ -2876,11 +3025,33 @@ export interface CompactInput {
    *  (today's output, unchanged). Snapshot fixtures omit it, so tests
    *  stay hermetic and pin the pre-install shape by default. */
   enabledShields?: string[];
+  /** node9's hooks are in place for an agent here. Absent = not installed:
+   *  the report then says how to turn node9 on. */
+  isWired?: boolean;
+  /** node9 settings were found on the machine (a config, a shield, a
+   *  workspace), so the scan did not judge with the defaults. */
+  savedSettings?: boolean;
   /** Whether this machine follows a workspace (config.policySource). Decides
    *  the COST panel's note: a connected machine is pointed at the dashboard,
    *  an unconnected one at `node9 login`. Absent = unconnected — snapshot
    *  fixtures omit it and stay hermetic (no config read during a render). */
   keyed?: boolean;
+}
+
+/** Print the installs in history that were not checked and the "Installed
+ *  add-ons" band, then a blank line; nothing when neither has a line. */
+function printAddonsBand(
+  addons: AddonStanding | undefined,
+  indent: string,
+  historyPackages?: HistoryPackages | null
+): void {
+  const lines = [
+    ...(historyPackages ? historyPackagesLines(historyPackages) : []),
+    ...(addons ? addonsBandLines(addons) : []),
+  ];
+  if (lines.length === 0) return;
+  for (const l of lines) console.log(indent + l);
+  console.log('');
 }
 
 export function renderCompactScorecard(input: CompactInput): void {
@@ -2952,15 +3123,11 @@ export function renderCompactScorecard(input: CompactInput): void {
   }
 
   if (blockedCount > 0) {
-    const topBlocked = topRulesByVerdict(summary.sections, 'block', 3)
-      .map((r) =>
-        r.count > 1 ? `${compactRuleLabel(r.name)} ×${r.count}` : compactRuleLabel(r.name)
-      )
-      .join(', ');
+    const topBlocked = plainRowList(summary, 'block', 3);
     console.log(
       chalk.red('🛑  ') +
         chalk.red.bold(String(blockedCount).padEnd(4)) +
-        chalk.dim('would have blocked'.padEnd(20)) +
+        chalk.dim(wouldHaveVerb(summary).padEnd(20)) +
         chalk.dim(`(${topBlocked})`)
     );
   }
@@ -2969,7 +3136,7 @@ export function renderCompactScorecard(input: CompactInput): void {
   // count toward wasted spend. Long iterations are sustained deep work on the
   // same target across many minutes — they look identical to a regex group-by
   // but are not waste, so we render them as a separate, lower-emphasis line.
-  const realLoops = scan.loopFindings.filter((l) => l.kind !== 'long-iteration');
+  const realLoops = agentLoops(scan.loopFindings);
   const longIterations = scan.loopFindings.filter((l) => l.kind === 'long-iteration');
 
   if (realLoops.length > 0) {
@@ -2992,23 +3159,25 @@ export function renderCompactScorecard(input: CompactInput): void {
       chalk.dim('📂  ') +
         chalk.dim.bold(String(longIterations.length).padEnd(4)) +
         chalk.dim('long iterations'.padEnd(20)) +
-        chalk.dim('(deep work — not waste)')
+        chalk.dim('(sustained work, not counted as loops)')
     );
   }
 
   if (reviewCount > 0) {
-    const topReview = topRulesByVerdict(summary.sections, 'review', 3)
-      .map((r) =>
-        r.count > 1 ? `${compactRuleLabel(r.name)} ×${r.count}` : compactRuleLabel(r.name)
-      )
-      .join(', ');
+    const topReview = plainRowList(summary, 'review', 3);
     console.log(
       chalk.yellow('👁  ') +
         chalk.yellow.bold(String(reviewCount).padEnd(4)) +
-        chalk.dim('flagged for review'.padEnd(20)) +
+        chalk.dim((summary.policy?.recordOnly ? 'logged only' : 'would have asked').padEnd(20)) +
         chalk.dim(`(${topReview})`)
     );
   }
+  const askedCompact = askedOnceLine(summary);
+  if (askedCompact) console.log(chalk.dim('·  ' + askedCompact));
+  const possibleCompact = possibleSecretsLine(summary);
+  if (possibleCompact) console.log(chalk.dim('·  ' + possibleCompact));
+  const notedCompact = notedLine(summary);
+  if (notedCompact) console.log(chalk.dim('·  ' + notedCompact));
   console.log('');
 
   // ── Blast radius (one-line categorical summary) ──────────────────────
@@ -3036,6 +3205,12 @@ export function renderCompactScorecard(input: CompactInput): void {
   }
 
   // ── CTA ──────────────────────────────────────────────────────────────
+  printAddonsBand(input.addons, '', input.historyPackages);
+  console.log(
+    chalk.dim('→  Machine score: run ') +
+      chalk.cyan('node9 posture') +
+      chalk.dim(" for this machine's score and what to fix first.")
+  );
   console.log(
     chalk.dim('→  ') +
       chalk.cyan('npx node9-ai scan') +
@@ -3112,12 +3287,13 @@ export function renderNarrativeScorecard(input: CompactInput): void {
   }
 
   // ── Loops → medium ──────────────────────────────────────────────────
-  if (scan.loopFindings.length > 0) {
-    const { wastePct, wastedCalls } = computeLoopWaste(scan.loopFindings, scan.totalToolCalls);
+  const loops = agentLoops(scan.loopFindings);
+  if (loops.length > 0) {
+    const { wastePct, wastedCalls } = computeLoopWaste(loops, scan.totalToolCalls);
     const cost = summary.loopWastedUSD > 0 ? `, ~${fmtCost(summary.loopWastedUSD)} wasted` : '';
     medium.push({
-      label: `${scan.loopFindings.length} agent loops (${wastedCalls} repeat calls, ${wastePct}% of calls${cost})`,
-      count: scan.loopFindings.length,
+      label: `${loops.length} agent loop${loops.length !== 1 ? 's' : ''} (${wastedCalls} repeat calls, ${wastePct}% of calls${cost})`,
+      count: loops.length,
     });
   }
 
@@ -3205,7 +3381,19 @@ export function renderNarrativeScorecard(input: CompactInput): void {
     console.log('');
   }
 
+  for (const line of [askedOnceLine(summary), possibleSecretsLine(summary)]) {
+    if (!line) continue;
+    console.log(chalk.dim('  ·  ' + line));
+    console.log('');
+  }
+
   // ── CTA ────────────────────────────────────────────────────────────
+  printAddonsBand(input.addons, '', input.historyPackages);
+  console.log(
+    chalk.dim('→  Machine score: run ') +
+      chalk.cyan('node9 posture') +
+      chalk.dim(" for this machine's score and what to fix first.")
+  );
   console.log(
     chalk.dim('→  ') +
       chalk.cyan('npx node9-ai scan') +
@@ -3221,19 +3409,19 @@ export function renderNarrativeScorecard(input: CompactInput): void {
 //
 // The default `node9 scan` output. Designed as the polished forecast
 // the user opens to act on — concise, scannable, with a SHIELDS panel
-// that converts hits into a "+N pts if you enable X" recommendation.
+// that ranks the protective shields first and names the one to enable.
 //
 // Mental model: 7 box-drawn panels stacked vertically.
 //   1. TOP FINDINGS      4 auto-derived bullets ranking severity
 //   2. LEAKS             5 most recent credential exposures
 //   3. BLOCKED           per-rule counts that node9 would have stopped
-//   4. REVIEW QUEUE      per-rule counts that node9 would have flagged
+//   4. WOULD ASK YOU     per-rule counts node9 would have asked about
 //   5. AGENT LOOPS       efficiency breakdown by tool + top stuck files
 //   6. BLAST RADIUS      paths an AI could reach on disk right now
-//   7. SHIELDS           recommendations w/ score deltas
+//   7. SHIELDS           recommendations, protective shields first
 //
 // Empty categories are skipped (no "0 leaks" filler rows). The hero
-// block (score line + stat card + spend) is emitted by the caller
+// block (stat card + spend) is emitted by the caller
 // before this function runs — we only render the panels themselves.
 //
 // `--drill-down` bypasses this renderer and uses the legacy verbose
@@ -3262,14 +3450,21 @@ function mkLine(...parts: Array<[string, ((s: string) => string)?]>): Line {
   return { rendered, width };
 }
 
-/** Helper: shorten a long rule name to fit a fixed column. Strips the
- *  `shield:<name>:` prefix that's already implied by the origin column,
- *  then truncates if still over `width`. Keeps the right edge of the
- *  column visually clean. */
-function shortRule(name: string, width: number): string {
-  const stripped = name.replace(/^shield:[^:]+:/, '');
-  if (stripped.length <= width) return stripped.padEnd(width);
-  return stripped.slice(0, width - 1) + '…';
+/** One row of the BLOCKED and WOULD ASK YOU panels: what, how often, and the
+ *  newest call behind it. */
+function actionRow(icon: [string, (s: string) => string], row: PlainRow): Line {
+  const room = PANEL_WIDTH - 4 - 4 - PLAIN_LABEL_MAX - 8;
+  const example = row.example.length > room ? row.example.slice(0, room - 1) + '…' : row.example;
+  const label =
+    row.label.length > PLAIN_LABEL_MAX
+      ? row.label.slice(0, PLAIN_LABEL_MAX - 1) + '…'
+      : row.label.padEnd(PLAIN_LABEL_MAX);
+  return mkLine(
+    icon,
+    [label, chalk.bold],
+    [' ×' + String(row.count).padEnd(5), chalk.bold],
+    [example, chalk.dim]
+  );
 }
 
 export function renderPanelScorecard(input: CompactInput, now: Date = new Date()): void {
@@ -3285,25 +3480,25 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
   const topLines: Line[] = [];
   if (scan.canaryFindings.length > 0) {
     const latest = scan.canaryFindings[0];
-    const rel = relativeDate(latest.timestamp, now);
+    const rel = relativeAgo(latest.timestamp, now);
     const n = scan.canaryFindings.length;
     topLines.push(
       mkLine(
         ['🪤 ', chalk.red],
         [`${n} decoy credential${n !== 1 ? 's' : ''} tripped  `, chalk.bold],
-        [`(latest: ${rel} ago, ${latest.kind} at ${displayHome(latest.path)})`, chalk.dim]
+        [`(latest: ${rel}, ${latest.kind} at ${displayHome(latest.path)})`, chalk.dim]
       )
     );
   }
   if (scan.dlpFindings.length > 0) {
     const latest = scan.dlpFindings[0];
-    const rel = relativeDate(latest.timestamp, now);
+    const rel = relativeAgo(latest.timestamp, now);
     const noun = `credential leak${scan.dlpFindings.length !== 1 ? 's' : ''}`;
     topLines.push(
       mkLine(
         ['🚨 ', chalk.red],
         [`${scan.dlpFindings.length} ${noun} in tool input  `, chalk.bold],
-        [`(latest: ${rel} ago, ${latest.patternName})`, chalk.dim]
+        [`(latest: ${rel}, ${latest.patternName})`, chalk.dim]
       )
     );
   }
@@ -3311,27 +3506,24 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
     // Keep TOP FINDINGS to a single line per category — only top 2
     // blocked rule names fit comfortably on an 80-col terminal after
     // the leading "🛑 N ops node9 would have blocked  (...)" framing.
-    const topBlocked = topRulesByVerdict(summary.sections, 'block', 2)
-      .map((r) =>
-        r.count > 1
-          ? `${shortRule(r.name, 20).trimEnd()} ×${r.count}`
-          : shortRule(r.name, 20).trimEnd()
-      )
-      .join(', ');
+    const topBlocked = plainRowList(summary, 'block', 1);
     topLines.push(
       mkLine(
         ['🛑 ', chalk.red],
-        [`${blockedCount} ops node9 would have blocked  `, chalk.bold],
+        [`${blockedCount} actions node9 ${wouldHaveVerb(summary)}  `, chalk.bold],
         [`(${topBlocked})`, chalk.dim]
       )
     );
   }
-  if (scan.loopFindings.length > 0) {
-    const { wastePct, wastedCalls } = computeLoopWaste(scan.loopFindings, scan.totalToolCalls);
+  // Loops are the same call again in a burst; sustained work on one file is
+  // not one (agentLoops). The top line and the panel count the same findings.
+  const loops = agentLoops(scan.loopFindings);
+  if (loops.length > 0) {
+    const { wastePct, wastedCalls } = computeLoopWaste(loops, scan.totalToolCalls);
     // Surface the dominant tool name inline — more useful than
     // "repeated patterns" filler and lets the line fit in 72 cols.
     const byTool = new Map<string, number>();
-    for (const f of scan.loopFindings) {
+    for (const f of loops) {
       byTool.set(f.toolName, (byTool.get(f.toolName) ?? 0) + Math.max(0, f.count - 1));
     }
     const top = [...byTool.entries()].sort((a, b) => b[1] - a[1])[0];
@@ -3341,24 +3533,14 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
     topLines.push(
       mkLine(
         ['🔁 ', chalk.yellow],
-        [`${scan.loopFindings.length} agent loops detected  `, chalk.bold],
+        [`${loops.length} agent loop${loops.length !== 1 ? 's' : ''} detected  `, chalk.bold],
         [detail, chalk.dim]
       )
     );
   }
   if (blastExposures > 0) {
-    // Option B (N1): no `+N pts` — the points were exposed × discount, a
-    // figure the reader cannot check. State-aware CTA (N6): never tell
-    // the user to enable a shield that is already enforcing.
-    const cta = enabledSet.has('project-jail')
-      ? '  → project-jail ✓ enabled'
-      : '  → enable project-jail';
     topLines.push(
-      mkLine(
-        ['🔭 ', chalk.red],
-        [`${blastExposures} secrets reachable on disk`, chalk.bold],
-        [cta, chalk.dim]
-      )
+      mkLine(['🔭 ', chalk.red], [`${blastExposures} secrets reachable on disk`, chalk.bold])
     );
   }
   if (topLines.length > 0) {
@@ -3427,66 +3609,50 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
   }
 
   // ── BLOCKED panel ───────────────────────────────────────────────────
-  // Per-rule counts attributable to block-verdict findings. Origin column
-  // shows whether the rule is a built-in default or comes from a shield.
+  // Per-rule counts attributable to block-verdict findings, in plain words.
   if (blockedCount > 0) {
     const blockedLines: Line[] = [];
-    const ruleEntries = topRulesByVerdict(summary.sections, 'block', 12);
-    for (const r of ruleEntries) {
-      const origin = originForRule(r.name, summary.sections, enabledSet);
-      blockedLines.push(
-        mkLine(
-          ['✗ ', chalk.red],
-          [shortRule(r.name, 24), chalk.bold],
-          [' ×' + String(r.count).padEnd(4), chalk.bold],
-          [' '],
-          [origin, chalk.dim]
-        )
-      );
+    for (const r of plainRows(summary.sections, 'block').slice(0, 12)) {
+      blockedLines.push(actionRow(['✗ ', chalk.red], r));
     }
-    const title = `BLOCKED  ·  ${blockedCount} ops node9 would have stopped`;
+    const title = `BLOCKED  ·  ${blockedCount} actions node9 ${wouldHaveVerb(summary, 'would have stopped')}`;
     for (const ln of boxPanel(title, blockedLines)) console.log('  ' + ln);
     console.log('');
   }
 
-  // ── REVIEW QUEUE panel ──────────────────────────────────────────────
-  // Same as BLOCKED but for review-verdict rules. User-config rules
-  // are pre-stripped from summary.sections by buildRuleSources, so the
-  // origin column only ever shows `default` or `needs shield:X`.
+  // ── WOULD ASK YOU panel ─────────────────────────────────────────────────
+  // Same as BLOCKED but for review-verdict rules.
   if (reviewCount > 0) {
     const reviewLines: Line[] = [];
-    const ruleEntries = topRulesByVerdict(summary.sections, 'review', 12);
-    for (const r of ruleEntries) {
-      const origin = originForRule(r.name, summary.sections, enabledSet);
-      reviewLines.push(
-        mkLine(
-          // VS-16 (U+FE0F) forces emoji-presentation so string-width
-          // returns 2 cells (matching how modern terminals actually
-          // render it). Without VS-16 string-width says 1 cell — and
-          // the right border drifts off. Same applies to 🛡 / ⚠ below.
-          ['👁️  ', chalk.yellow],
-          [shortRule(r.name, 24), chalk.bold],
-          [' ×' + String(r.count).padEnd(4), chalk.bold],
-          [' '],
-          [origin, chalk.dim]
-        )
-      );
+    for (const r of plainRows(summary.sections, 'review').slice(0, 12)) {
+      // VS-16 (U+FE0F) forces emoji-presentation so string-width
+      // returns 2 cells (matching how modern terminals actually
+      // render it). Without VS-16 string-width says 1 cell — and
+      // the right border drifts off. Same applies to 🛡 / ⚠ below.
+      reviewLines.push(actionRow(['👁️  ', chalk.yellow], r));
     }
-    const title = `REVIEW QUEUE  ·  ${reviewCount} ops flagged for approval`;
+    const title = summary.policy?.recordOnly
+      ? `LOGGED ONLY  ·  ${reviewCount} actions, nobody was asked`
+      : `WOULD ASK YOU  ·  ${reviewCount} times, before the action runs`;
     for (const ln of boxPanel(title, reviewLines)) console.log('  ' + ln);
+    console.log('');
+  }
+  for (const line of [askedOnceLine(summary), possibleSecretsLine(summary), notedLine(summary)]) {
+    if (!line) continue;
+    console.log('  ' + chalk.dim('·  ' + line));
     console.log('');
   }
 
   // ── AGENT LOOPS panel ───────────────────────────────────────────────
   // Efficiency, not severity. Split off from REVIEW so the eye isn't
   // confused about what "needs approval" vs "is wasteful but harmless".
-  if (scan.loopFindings.length > 0) {
-    const { wastePct, wastedCalls } = computeLoopWaste(scan.loopFindings, scan.totalToolCalls);
+  if (loops.length > 0) {
+    const { wastePct, wastedCalls } = computeLoopWaste(loops, scan.totalToolCalls);
 
     // Group loop findings by toolName to compute the breakdown.
     const byTool = new Map<string, number>();
     let totalRepeats = 0;
-    for (const f of scan.loopFindings) {
+    for (const f of loops) {
       const repeats = Math.max(0, f.count - 1);
       byTool.set(f.toolName, (byTool.get(f.toolName) ?? 0) + repeats);
       totalRepeats += repeats;
@@ -3505,7 +3671,7 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
     }
 
     // Top stuck files: most-repeated single LoopFinding rows.
-    const topStuck = [...scan.loopFindings].sort((a, b) => b.count - a.count).slice(0, 3);
+    const topStuck = [...loops].sort((a, b) => b.count - a.count).slice(0, 3);
     if (topStuck.length > 0) {
       loopLines.push(mkLine([''])); // blank separator inside box
       loopLines.push(mkLine(['Top stuck patterns:', chalk.dim]));
@@ -3521,7 +3687,7 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
 
     const wasteSuffix =
       wastedCalls > 0 ? `  ·  ${wastedCalls} repeat calls (${wastePct}% of all calls)` : '';
-    const title = `AGENT LOOPS  ·  ${scan.loopFindings.length} pattern${scan.loopFindings.length !== 1 ? 's' : ''}${wasteSuffix}`;
+    const title = `AGENT LOOPS  ·  ${loops.length} pattern${loops.length !== 1 ? 's' : ''}${wasteSuffix}`;
     for (const ln of boxPanel(title, loopLines)) console.log('  ' + ln);
     // Earlier the "N repeated calls (~N × cost-per-iteration)" line
     // printed below the panel, but it sat outside the frame and read
@@ -3561,115 +3727,45 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
   }
 
   // ── SHIELDS panel — the action recommendation ─────────────────────
-  // Per-shield "would catch N ops" with a score delta for protective
-  // shields (project-jail today; future protective shields auto-extend
-  // via PROTECTIVE_SHIELD_DISCOUNTS).
-  const shieldImpacts = rollupByShield(summary.sections);
+  // The scan runs only the shields that are on, so only they have a count
+  // (same law as ShieldsPanel.tsx).
+  const isWired = input.isWired === true;
   const shieldLines: Line[] = [];
-
-  // Sort: protective shields with score impact first, then by hit count.
-  const ranked = [...shieldImpacts].sort((a, b) => {
-    const aDiscount = PROTECTIVE_SHIELD_DISCOUNTS[a.shieldName] ?? 0;
-    const bDiscount = PROTECTIVE_SHIELD_DISCOUNTS[b.shieldName] ?? 0;
-    if (aDiscount !== bDiscount) return bDiscount - aDiscount;
-    return b.totalCatches - a.totalCatches;
-  });
-
-  for (const impact of ranked) {
-    if (impact.totalCatches === 0) continue; // hit shields only — zero-hits go to footer
-    const discount = PROTECTIVE_SHIELD_DISCOUNTS[impact.shieldName] ?? 0;
-    const isOn = enabledSet.has(impact.shieldName);
-    const icon = discount > 0 ? '🛡️  ' : '☐   ';
-    const wouldCatch = `catches ${impact.totalCatches} op${impact.totalCatches !== 1 ? 's' : ''}`;
-    // Option B (N1): no `+N pts (5 → 72)` — score arithmetic the reader
-    // cannot check (this chalk twin lagged the ink fix in 3c10119).
-    // Tense honesty (N6): `✓ enabled` is a statement about NOW; whether
-    // PAST events were blocked is report's claim to make, not scan's.
-    const suffix = isOn ? '✓ enabled' : discount > 0 ? '→ blocks these reads in-path' : '';
+  if (!isWired) {
+    shieldLines.push(mkLine([`→ ${INSTALL_COMMAND}`, chalk.cyan.bold]));
+    shieldLines.push(mkLine(['  ' + settingsNote(input.savedSettings === true), chalk.dim]));
+  }
+  const shieldHits = rollupByShield(summary.sections).filter(
+    (i) => i.totalCatches > 0 && enabledSet.has(i.shieldName)
+  );
+  for (const impact of shieldHits) {
+    const catches = `catches ${impact.totalCatches} action${impact.totalCatches !== 1 ? 's' : ''}`;
     shieldLines.push(
       mkLine(
-        [icon, discount > 0 ? chalk.cyan : chalk.dim],
+        ['🛡️  ', chalk.cyan],
         [impact.shieldName.padEnd(14), chalk.bold],
-        [wouldCatch.padEnd(22), chalk.dim],
-        [suffix, isOn || discount > 0 ? chalk.green.bold : chalk.dim]
+        [catches.padEnd(22), chalk.dim],
+        ['✓ enabled', chalk.green.bold]
       )
     );
-    // Top rule descriptions on a sub-line.
-    if (impact.topRuleLabels.length > 0) {
-      const rules = impact.topRuleLabels.join(', ');
-      shieldLines.push(mkLine(['      ', chalk.dim], [rules, chalk.dim]));
-    }
   }
-
-  // Zero-hit builtin shields on a single collapsed line — acknowledges
-  // they exist without bloating the panel.
-  const hitShieldSet = new Set(
-    shieldImpacts.filter((i) => i.totalCatches > 0).map((i) => i.shieldName)
-  );
-  // Built-ins only — a user-installed shield must not appear in the "install
-  // these builtins proactively" hint, and keeping this off the user-shield
-  // registry (SHIELDS) also makes the render hermetic for snapshot tests.
-  // Zero-hit builtins split by state (N6): only a shield that is NOT
-  // already enforcing may be pitched as "install proactively" — the
-  // founder's machine showed an ACTIVE postgres shield under that line.
-  const zeroHitAll = Object.keys(BUILTIN_SHIELDS)
-    .filter((name) => !hitShieldSet.has(name))
-    .sort();
-  const zeroHitBuiltins = zeroHitAll.filter((name) => !enabledSet.has(name));
-  const zeroHitEnabled = zeroHitAll.filter((name) => enabledSet.has(name));
-  if (zeroHitEnabled.length > 0) {
-    shieldLines.push(mkLine([''])); // blank separator
-    shieldLines.push(
-      mkLine([
-        `✓ active: ${zeroHitEnabled.join(' · ')}  (no hits in this history)`,
-        chalk.green.dim,
-      ])
-    );
+  const hitNames = new Set(shieldHits.map((i) => i.shieldName));
+  const quiet = [...enabledSet].filter((name) => !hitNames.has(name)).sort();
+  if (quiet.length > 0) {
+    shieldLines.push(mkLine([`✓ active: ${quiet.join(' · ')}`, chalk.green.dim]));
+    shieldLines.push(mkLine(['  (no hits in this history)', chalk.dim]));
   }
-  if (zeroHitBuiltins.length > 0) {
-    shieldLines.push(mkLine([''])); // blank separator
-    shieldLines.push(mkLine([zeroHitBuiltins.join(' · '), chalk.dim]));
-    shieldLines.push(mkLine(['      no hits in your history — install proactively', chalk.dim]));
+  const notRun = shieldsNotRun(enabledSet, isWired);
+  if (notRun.length > 0) {
+    shieldLines.push(mkLine(['  Optional, not scanned:', chalk.dim]));
+    shieldLines.push(mkLine(['  ' + notRun.join(' · '), chalk.dim]));
   }
-
-  // Final CTA line: highest-impact protective shield NOT already enabled
-  // (N6 — never hand the user a command that is already true). Option B
-  // (N1): "widest coverage", not `+N pts` (chalk twin of ink 3c10119).
-  const topRec = ranked.find(
-    (r) =>
-      r.totalCatches > 0 &&
-      (PROTECTIVE_SHIELD_DISCOUNTS[r.shieldName] ?? 0) > 0 &&
-      !enabledSet.has(r.shieldName)
-  );
-  const allCovered =
-    !topRec &&
-    ranked.some(
-      (r) =>
-        r.totalCatches > 0 &&
-        (PROTECTIVE_SHIELD_DISCOUNTS[r.shieldName] ?? 0) > 0 &&
-        enabledSet.has(r.shieldName)
-    );
-  if (topRec) {
-    const cta = `→ node9 shield enable ${topRec.shieldName}   (start here — widest coverage)`;
-    shieldLines.push(mkLine([''])); // blank separator
-    shieldLines.push(mkLine([cta, chalk.cyan]));
-  } else if (allCovered) {
-    shieldLines.push(mkLine([''])); // blank separator
-    shieldLines.push(mkLine(['✓ recommended shields are enabled', chalk.green.bold]));
-  }
-
   if (shieldLines.length > 0) {
-    const title =
-      enabledSet.size > 0
-        ? 'SHIELDS  ·  your coverage vs what we found'
-        : 'SHIELDS  ·  install node9 + enable these to catch what we found';
-    for (const ln of boxPanel(title, shieldLines)) console.log('  ' + ln);
+    for (const ln of boxPanel(isWired ? 'SHIELDS' : 'TURN ON NODE9', shieldLines))
+      console.log('  ' + ln);
     console.log('');
   }
 }
-
-// originForRule moved to scan-derive.ts when it became state-aware (N6) —
-// one law shared with BlockedPanel/ReviewQueuePanel so phrasing can't drift.
 
 // ---------------------------------------------------------------------------
 // Registered command
@@ -3679,8 +3775,12 @@ export function registerScanCommand(program: Command): void {
   program
     .command('scan')
     .description('Forecast: scan agent history and show what node9 would catch if installed')
-    .option('--all', 'Scan all history (default: last 90 days)')
-    .option('--days <n>', 'Scan last N days of history', '90')
+    .option('--all', 'Scan all history (default: last 30 days)')
+    .option('--days <n>', 'Scan the last N days of history', '30')
+    .option(
+      '--no-cache',
+      'Re-read and re-judge every transcript; the per-file results otherwise kept under ~/.node9/scan-cache are not read or written'
+    )
     .option('--top <n>', 'Max findings to show per rule (default: 5)', '5')
     .option('--drill-down', 'Show all findings with full commands and session IDs')
     .option('--compact', 'Compact one-screen scorecard — for screenshots and sharing')
@@ -3693,16 +3793,17 @@ export function registerScanCommand(program: Command): void {
     .option(
       '--upload-history',
       'Upload aggregate counts from existing JSONL sessions to the SaaS dashboard. ' +
-        'Defaults to last 3 months; override with --since. Idempotent (safe to re-run).'
+        'Defaults to the last 30 days, the window of `node9 scan`; override with --since. Idempotent (safe to re-run).'
     )
     .option(
       '--since <window>',
-      'Backfill window: 3m | 6m | 1y | YYYY-MM-DD. Only used with --upload-history.',
-      '3m'
+      'Backfill window: 30d | 3m | 6m | 1y | YYYY-MM-DD. Only used with --upload-history.',
+      '30d'
     )
     .action(
       async (options: {
         all?: boolean;
+        cache?: boolean;
         days: string;
         top: string;
         drillDown?: boolean;
@@ -3727,27 +3828,44 @@ export function registerScanCommand(program: Command): void {
         // posts to the SaaS.
         if (options.uploadHistory) {
           const { runUploadHistory } = await import('../../scan-upload-history.js');
-          await runUploadHistory({ since: options.since ?? '3m' });
+          await runUploadHistory({ since: options.since ?? '30d' });
           return;
         }
         const drillDown = options.drillDown ?? false;
         const topN = drillDown ? Infinity : Math.max(1, parseInt(options.top, 10) || 5);
         const previewWidth = 70;
+        const dayCount = Number(options.days);
+        if (!options.all && !(Number.isInteger(dayCount) && dayCount > 0)) {
+          console.error('error: --days must be a positive whole number of days (or use --all)');
+          process.exit(1);
+        }
         const startDate = options.all
           ? null
           : (() => {
               const d = new Date();
-              d.setDate(d.getDate() - (parseInt(options.days, 10) || 90));
+              d.setDate(d.getDate() - dayCount);
               d.setHours(0, 0, 0, 0);
               return d;
             })();
+        // An interrupted scan keeps what it judged: the cache index is flushed
+        // on the way out (fw#406).
+        const onInterrupt = () => {
+          flushScanCaches();
+          process.exit(130);
+        };
+        process.once('SIGINT', onInterrupt);
+        process.once('SIGTERM', onInterrupt);
+        const stopInterruptHandler = () => {
+          process.removeListener('SIGINT', onInterrupt);
+          process.removeListener('SIGTERM', onInterrupt);
+        };
 
         // "Wired" = node9 hooks are actually installed in at least one agent's
         // settings file (~/.claude/settings.json, ~/.gemini/settings.json, etc.).
         // This is the real signal that future sessions are protected — checking
         // for ~/.node9/audit.log alone falsely treats npx users as installed
         // after their first run.
-        const isWired = getAgentsStatus().some((a) => a.wired);
+        const isWired = getAgentWiring().some((a) => a.isProtected);
 
         // What the gate is ACTUALLY enforcing (N6) — the apply loop's own
         // testimony, never shields.json / rules-cache.json directly (the
@@ -3757,6 +3875,10 @@ export function registerScanCommand(program: Command): void {
         // Decides the COST panel's note (dashboard vs `node9 login`). Read once
         // here so a render never touches the config — snapshot fixtures omit it.
         const keyed = isKeyedForPolicy();
+        const savedSettings =
+          keyed ||
+          enabledShields.length > 0 ||
+          fs.existsSync(path.join(os.homedir(), '.node9', 'config.json'));
         const enabledShieldSet = new Set(enabledShields);
 
         // Compact / narrative modes print their own self-contained scorecard —
@@ -3799,7 +3921,7 @@ export function registerScanCommand(program: Command): void {
           );
         }
 
-        const totalFiles = countScanFiles();
+        const totalFiles = countScanFiles(startDate);
         let filesScanned = 0;
         let linesScanned = 0;
         let lastRender = 0;
@@ -3817,18 +3939,21 @@ export function registerScanCommand(program: Command): void {
           }
         };
         if (useTTY) renderProgressBar(0, totalFiles, 0);
-        const claudeScan = scanClaudeHistory(startDate, onProgress, onLine);
-        const geminiScan = scanGeminiHistory(
+        const scanOpts: ScanOptions = { cache: options.cache !== false };
+        const claudeScan = await scanClaudeHistory(startDate, onProgress, onLine, scanOpts);
+        const geminiScan = await scanGeminiHistory(
           startDate,
           (done) => onProgress(claudeScan.filesScanned + done),
-          onLine
+          onLine,
+          scanOpts
         );
-        const antigravityScan = scanAntigravityHistory(
+        const antigravityScan = await scanAntigravityHistory(
           startDate,
           (done) => onProgress(claudeScan.filesScanned + geminiScan.filesScanned + done),
-          onLine
+          onLine,
+          scanOpts
         );
-        const copilotScan = scanCopilotHistory(
+        const copilotScan = await scanCopilotHistory(
           startDate,
           (done) =>
             onProgress(
@@ -3837,9 +3962,10 @@ export function registerScanCommand(program: Command): void {
                 antigravityScan.filesScanned +
                 done
             ),
-          onLine
+          onLine,
+          scanOpts
         );
-        const codexScan = scanCodexHistory(
+        const codexScan = await scanCodexHistory(
           startDate,
           (done) =>
             onProgress(
@@ -3849,27 +3975,42 @@ export function registerScanCommand(program: Command): void {
                 copilotScan.filesScanned +
                 done
             ),
-          onLine
+          onLine,
+          scanOpts
         );
+        stopInterruptHandler();
+        // Installs the local malicious-package index could not settle: one
+        // request for all of them, before the results are merged and counted.
+        const historyPackages = await resolveHistoryPackages([
+          claudeScan,
+          geminiScan,
+          antigravityScan,
+          copilotScan,
+          codexScan,
+        ]);
         const scan = mergeScans(
           mergeScans(mergeScans(mergeScans(claudeScan, geminiScan), antigravityScan), copilotScan),
           codexScan
         );
-        scan.dlpFindings.push(...scanShellConfig());
-        const summary = buildScanSummary([
-          { id: 'claude', label: 'Claude', icon: '🤖', scan: claudeScan },
-          { id: 'gemini', label: 'Gemini', icon: '♊', scan: geminiScan },
-          { id: 'antigravity', label: 'Antigravity', icon: '🚀', scan: antigravityScan },
-          { id: 'copilot', label: 'Copilot', icon: '🐙', scan: copilotScan },
-          { id: 'codex', label: 'Codex', icon: '🔮', scan: codexScan },
-        ]);
+        const shellConfig = scanShellConfig();
+        for (const leak of shellConfig) leakListFor(scan, leak).push(leak);
+        const summary = buildScanSummary(
+          [
+            { id: 'claude', label: 'Claude', icon: '🤖', scan: claudeScan },
+            { id: 'gemini', label: 'Gemini', icon: '♊', scan: geminiScan },
+            { id: 'antigravity', label: 'Antigravity', icon: '🚀', scan: antigravityScan },
+            { id: 'copilot', label: 'Copilot', icon: '🐙', scan: copilotScan },
+            { id: 'codex', label: 'Codex', icon: '🔮', scan: codexScan },
+          ],
+          { possibleSecrets: shellConfig.filter((leak) => leak.evidence === 'name') }
+        );
         if (useTTY) process.stdout.write('\r' + ' '.repeat(60) + '\r');
 
         if (scan.filesScanned === 0 && !options.json) {
           console.log(chalk.yellow('  No session history found.'));
           console.log(
             chalk.gray(
-              '  Supported: Claude Code (~/.claude/projects/) · Gemini CLI (~/.gemini/tmp/) · Antigravity (~/.gemini/antigravity-*/brain/) · Copilot CLI (~/.copilot/session-state/)\n'
+              '  Supported: Claude Code (~/.claude/projects/) · Gemini CLI (~/.gemini/tmp/) · Antigravity (~/.gemini/antigravity-*/brain/) · Copilot CLI (~/.copilot/session-state/) · Codex (~/.codex/sessions/)\n'
             )
           );
           return;
@@ -3926,11 +4067,13 @@ export function registerScanCommand(program: Command): void {
         const blockedCount = scan.findings.filter((f) => f.source.rule.verdict === 'block').length;
         const reviewCount = totalFindings - blockedCount;
 
-        // Run blast scan up front so the Security Score can lead the report.
-        // Used both in the top hero block and the detailed Blast Radius section
-        // at the end of the output.
+        // Run blast up front: the Blast Radius section, the JSON envelope and
+        // the history record read it. Its score is not printed (fw#421).
         const blast = runBlast();
         const blastExposures = blast.reachable.length + blast.envFindings.length;
+        // What is installed now, beside the history: the add-ons band and
+        // the JSON envelope read it. From disk only, never throws.
+        const addons = addonStanding();
 
         // ── JSON output mode ────────────────────────────────────────────────
         // Emits one valid JSON object to stdout and returns. All preamble and
@@ -3941,6 +4084,8 @@ export function registerScanCommand(program: Command): void {
             scan,
             summary,
             blast,
+            addons,
+            ...(historyPackages && { packageInstalls: historyPackages }),
             isWired,
             generatedAt: new Date().toISOString(),
           });
@@ -3953,9 +4098,7 @@ export function registerScanCommand(program: Command): void {
         // and shows a delta. Compact / narrative modes are deterministic
         // screenshot artifacts; --json already returned above. Fail-soft:
         // any history I/O error is swallowed inside the helpers.
-        let scanDelta: ReturnType<typeof computeScanDelta> = null;
         if (!screenshotMode) {
-          const previous = readPreviousScan();
           const currentRecord: ScanHistoryRecord = {
             timestamp: new Date().toISOString(),
             score: blast.score,
@@ -3963,11 +4106,10 @@ export function registerScanCommand(program: Command): void {
             review: reviewCount,
             leaks: scan.dlpFindings.length,
             canaries: scan.canaryFindings.length,
-            loops: scan.loopFindings.length,
+            loops: agentLoops(scan.loopFindings).length,
             totalCalls: scan.totalToolCalls,
           };
           appendScanHistory(currentRecord);
-          scanDelta = computeScanDelta(currentRecord, previous);
         }
 
         // ── Compact scorecard mode ──────────────────────────────────────────
@@ -3983,7 +4125,11 @@ export function registerScanCommand(program: Command): void {
             blockedCount,
             reviewCount,
             enabledShields,
+            isWired,
+            savedSettings,
             keyed,
+            addons,
+            historyPackages,
           });
           return;
         }
@@ -4001,7 +4147,11 @@ export function registerScanCommand(program: Command): void {
             blockedCount,
             reviewCount,
             enabledShields,
+            isWired,
+            savedSettings,
             keyed,
+            addons,
+            historyPackages,
           });
           return;
         }
@@ -4041,37 +4191,14 @@ export function registerScanCommand(program: Command): void {
           // first 5 lines, not buried at the bottom. The detailed per-section
           // breakdowns below provide the rest.
           const totalRisky = scan.canaryFindings.length + totalFindings + scan.dlpFindings.length;
-          const score = classifyScore(blast.score);
-          const severityDisplay =
-            score.band === 'critical' ? chalk.red.bold(score.label) : score.color(score.label);
-          // Trend suffix vs the user's last scan (if any). Higher score =
-          // safer, so a positive scoreDelta is good (green ▲); negative is
-          // bad (red ▼). Hidden when no prior data or unchanged same-day.
-          const trendSuffix = (() => {
-            if (!scanDelta) return '';
-            const { scoreDelta, daysAgo } = scanDelta;
-            if (scoreDelta === 0) return '';
-            const arrow =
-              scoreDelta > 0
-                ? chalk.green(`▲${scoreDelta}`)
-                : chalk.red(`▼${Math.abs(scoreDelta)}`);
-            const since =
-              daysAgo === 0 ? 'today' : daysAgo === 1 ? 'yesterday' : `${daysAgo} days ago`;
-            return chalk.dim('  ·  ') + arrow + chalk.dim(` since ${since}`);
-          })();
-          if (!useInkForHero) {
+          // No score here (fw#421): the posture score is the machine score and
+          // the pointer at the end of the report names it. A clean history
+          // already said so above.
+          if (!useInkForHero && totalRisky > 0) {
             console.log(
               '  ' +
-                (score.band === 'critical' ? chalk.red.bold('⚠  ') : '') +
-                chalk.bold('Security Score ') +
-                score.color.bold(`${blast.score}/100`) +
-                '  ' +
-                severityDisplay +
-                trendSuffix +
-                chalk.dim('  ·  ') +
-                (totalRisky > 0
-                  ? chalk.red.bold(`${totalRisky} risky operation${totalRisky !== 1 ? 's' : ''}`)
-                  : chalk.green('No risky operations'))
+                chalk.red.bold(`${totalRisky} risky operation${totalRisky !== 1 ? 's' : ''}`) +
+                chalk.dim(' in the scanned history')
             );
           }
 
@@ -4089,19 +4216,24 @@ export function registerScanCommand(program: Command): void {
               chalk.red('🛑 ') + chalk.red.bold(String(blockedCount)) + chalk.dim(' blocked')
             );
           }
-          if (scan.loopFindings.length > 0) {
-            const { wastePct } = computeLoopWaste(scan.loopFindings, scan.totalToolCalls);
+          // The same findings the scorecard counts as loops (agentLoops).
+          const loops = agentLoops(scan.loopFindings);
+          const sustained = scan.loopFindings.filter((l) => l.kind === 'long-iteration');
+          if (loops.length > 0) {
+            const { wastePct } = computeLoopWaste(loops, scan.totalToolCalls);
             const wasteSuffix = wastePct > 0 ? chalk.dim(` (${wastePct}% of calls)`) : '';
             cardParts.push(
               chalk.yellow('🔁 ') +
-                chalk.yellow.bold(String(scan.loopFindings.length)) +
-                chalk.dim(' loops') +
+                chalk.yellow.bold(String(loops.length)) +
+                chalk.dim(` loop${loops.length !== 1 ? 's' : ''}`) +
                 wasteSuffix
             );
           }
           if (reviewCount > 0) {
             cardParts.push(
-              chalk.yellow('👁 ') + chalk.yellow.bold(String(reviewCount)) + chalk.dim(' flagged')
+              chalk.yellow('👁 ') +
+                chalk.yellow.bold(String(reviewCount)) +
+                chalk.dim(summary.policy?.recordOnly ? ' logged only' : ' to approve')
             );
           }
           if (blastExposures > 0) {
@@ -4176,6 +4308,8 @@ export function registerScanCommand(program: Command): void {
                   blockedCount,
                   reviewCount,
                   enabledShields,
+                  isWired,
+                  savedSettings,
                   keyed,
                 },
                 rangeLabel
@@ -4194,6 +4328,8 @@ export function registerScanCommand(program: Command): void {
                 blockedCount,
                 reviewCount,
                 enabledShields,
+                isWired,
+                savedSettings,
                 keyed,
               });
             }
@@ -4201,26 +4337,37 @@ export function registerScanCommand(program: Command): void {
             // verbose render. Points to monitor (live dashboard) and
             // drill-down (forensic deep-dive) — NOT `node9 report`
             // which is a different command for installed users.
-            const cta = isWired ? '✅ node9 is active' : '→ install node9 to enable protection';
-            console.log('  ' + chalk.green(cta));
+            // The one machine score lives in posture (fw#421): say so before
+            // the CTAs, in every scorecard mode.
+            printAddonsBand(addons, '  ');
+            // Not installed: the reader has no `node9` command yet.
+            const bin = isWired ? 'node9' : 'npx node9-ai';
             console.log(
-              '  ' +
-                chalk.dim('→ ') +
-                chalk.cyan('node9 monitor') +
-                chalk.dim('              live dashboard')
+              chalk.dim('  Machine score: run ') +
+                chalk.cyan(`${bin} posture`) +
+                chalk.dim(" for this machine's score and what to fix first.")
             );
-            console.log(
-              '  ' +
-                chalk.dim('→ ') +
-                chalk.cyan('node9 scan --drill-down') +
-                chalk.dim('    full commands + session IDs')
-            );
+            console.log('');
+            const next: Array<[string, string]> = [
+              ...(isWired
+                ? ([['node9 monitor', 'live dashboard']] as Array<[string, string]>)
+                : []),
+              [`${bin} scan --drill-down`, 'every call, with its session'],
+            ];
+            if (isWired) console.log('  ' + chalk.green('✅ node9 is active'));
+            for (const [command, what] of next)
+              console.log(
+                '  ' + chalk.dim('→ ') + chalk.cyan(command.padEnd(34)) + chalk.dim(what)
+              );
             console.log(
               '  ' +
                 chalk.dim('→ ') +
                 chalk.cyan.underline('https://node9.ai/auth/signup?ref=cli_scan') +
                 chalk.dim('   track your fleet')
             );
+            const packagesNote = historyPackages ? historyPackagesNote(historyPackages, bin) : [];
+            if (packagesNote.length > 0) console.log('');
+            for (const l of packagesNote) console.log('  ' + chalk.dim(l));
             console.log('');
             return;
           }
@@ -4327,7 +4474,7 @@ export function registerScanCommand(program: Command): void {
                 chalk.red.bold('🛑  Blocked') +
                 chalk.dim('  ·  ') +
                 chalk.red(
-                  `${blockedCount} operation${blockedCount !== 1 ? 's' : ''} node9 would have stopped`
+                  `${blockedCount} operation${blockedCount !== 1 ? 's' : ''} node9 ${wouldHaveVerb(summary, 'would have stopped')}`
                 )
             );
             for (const section of blockedRuleSections) {
@@ -4339,7 +4486,28 @@ export function registerScanCommand(program: Command): void {
           }
 
           // ── Agent Loops ────────────────────────────────────────────────────
-          if (scan.loopFindings.length > 0) {
+          // One row per finding. Symmetric with printFindingRow: a stale row
+          // is dimmed so old churn fades behind anything from this week.
+          const printLoopRow = (f: LoopFinding): void => {
+            const stale = isStaleFinding(f.timestamp);
+            const ts = f.timestamp ? chalk.dim(fmtTs(f.timestamp) + '  ') : '';
+            const proj = chalk.dim(f.project.slice(0, 22).padEnd(22) + '  ');
+            const agentLabel = agentBadgeText(f.agent);
+            const agentBadge = stale
+              ? chalk.dim(agentLabel)
+              : chalk[agentColorName(f.agent)](agentLabel);
+            const toolDisplay = stale ? chalk.dim(f.toolName) : chalk.yellow(f.toolName);
+            const cmdDisplay = stale ? chalk.dim(f.commandPreview) : chalk.gray(f.commandPreview);
+            const sessionSuffix = f.sessionId ? chalk.dim(`  → ${f.sessionId.slice(0, 8)}`) : '';
+            console.log(
+              `    ${ts}${proj}${agentBadge}` +
+                toolDisplay +
+                chalk.dim(`  ×${f.count}  `) +
+                cmdDisplay +
+                sessionSuffix
+            );
+          };
+          if (loops.length > 0) {
             console.log('  ' + chalk.dim('─'.repeat(70)));
             const loopCostLabel =
               summary.loopWastedUSD > 0
@@ -4351,37 +4519,14 @@ export function registerScanCommand(program: Command): void {
                 chalk.yellow.bold('🔁  Agent Loops') +
                 chalk.dim('  ·  ') +
                 chalk.yellow(
-                  `${num(scan.loopFindings.length)} repeated pattern${scan.loopFindings.length !== 1 ? 's' : ''} found`
+                  `${num(loops.length)} repeated pattern${loops.length !== 1 ? 's' : ''} found`
                 ) +
                 loopCostLabel
             );
-            const shownLoops = drillDown ? scan.loopFindings : scan.loopFindings.slice(0, topN);
-            for (const f of shownLoops) {
-              // Symmetric with printFindingRow: dim stale loops across the row
-              // so old churn fades behind anything from this week.
-              const stale = isStaleFinding(f.timestamp);
-              const ts = f.timestamp ? chalk.dim(fmtTs(f.timestamp) + '  ') : '';
-              const proj = chalk.dim(f.project.slice(0, 22).padEnd(22) + '  ');
-              const agentLabel = agentBadgeText(f.agent);
-              const agentBadge = stale
-                ? chalk.dim(agentLabel)
-                : chalk[agentColorName(f.agent)](agentLabel);
-              const toolDisplay = stale ? chalk.dim(f.toolName) : chalk.yellow(f.toolName);
-              const cmdDisplay = stale ? chalk.dim(f.commandPreview) : chalk.gray(f.commandPreview);
-              const sessionSuffix = f.sessionId ? chalk.dim(`  → ${f.sessionId.slice(0, 8)}`) : '';
+            for (const f of drillDown ? loops : loops.slice(0, topN)) printLoopRow(f);
+            if (!drillDown && loops.length > topN) {
               console.log(
-                `    ${ts}${proj}${agentBadge}` +
-                  toolDisplay +
-                  chalk.dim(`  ×${f.count}  `) +
-                  cmdDisplay +
-                  sessionSuffix
-              );
-            }
-            if (!drillDown && scan.loopFindings.length > topN) {
-              console.log(
-                chalk.dim(
-                  `    … and ${scan.loopFindings.length - topN} more  (--drill-down for full list)`
-                )
+                chalk.dim(`    … and ${loops.length - topN} more  (--drill-down for full list)`)
               );
             }
 
@@ -4389,7 +4534,7 @@ export function registerScanCommand(program: Command): void {
             // Aggregate repeat calls (count - 1 per finding) by toolName, so
             // a heavy user can see at a glance which tool is burning their
             // tokens. Hidden when total waste is trivial (<5) to avoid noise.
-            const stuckTools = computeStuckTools(scan.loopFindings);
+            const stuckTools = computeStuckTools(loops);
             if (stuckTools.length > 0) {
               console.log('');
               console.log('  ' + chalk.dim('Most stuck tools:'));
@@ -4404,6 +4549,23 @@ export function registerScanCommand(program: Command): void {
               }
             }
 
+            console.log('');
+          }
+
+          // ── Sustained work ─────────────────────────────────────────────────
+          // The full list only: many edits of one file, or one command run
+          // again over ten minutes or more. Listed apart and never counted
+          // in the loops above.
+          if (drillDown && sustained.length > 0) {
+            console.log('  ' + chalk.dim('─'.repeat(70)));
+            console.log(
+              '  ' +
+                chalk.bold('📂  Sustained work') +
+                chalk.dim(
+                  `  ·  ${num(sustained.length)} file${sustained.length !== 1 ? 's' : ''} or command${sustained.length !== 1 ? 's' : ''}, not counted as loops`
+                )
+            );
+            for (const f of sustained) printLoopRow(f);
             console.log('');
           }
 
@@ -4431,6 +4593,59 @@ export function registerScanCommand(program: Command): void {
             console.log('');
           }
 
+          const askedOnce = askedOnceLine(summary);
+          if (askedOnce) {
+            console.log('  ' + chalk.dim('·  ' + askedOnce));
+            console.log('');
+          }
+
+          // ── Possible secrets ───────────────────────────────────────────────
+          // Not leaks: a name says secret, the value has no key's format.
+          const possible = possibleSecretsLine(summary);
+          if (possible) {
+            console.log('  ' + chalk.dim('·  ' + possible));
+            if (drillDown) {
+              for (const f of scan.possibleSecrets ?? []) {
+                console.log(
+                  '    ' +
+                    chalk.dim(
+                      `${f.timestamp ? fmtTs(f.timestamp) + '  ' : ''}${f.project.slice(0, 22).padEnd(22)}  ` +
+                        `${f.patternName}  ${f.redactedSample}  [${entryPathLabel(f.toolName)}]` +
+                        (f.sessionId ? `  → ${f.sessionId.slice(0, 8)}` : '')
+                    )
+                );
+              }
+            }
+            console.log('');
+          }
+
+          // ── Recorded and let through ───────────────────────────────────────
+          // Not reviews: the gate judged these calls and nobody was asked.
+          const noted = notedLine(summary);
+          if (noted) {
+            console.log('  ' + chalk.dim('·  ' + noted));
+            // The full list shows which calls: a check set to log is set so
+            // to see what it would catch. A few per check, never all.
+            if (drillDown) {
+              for (const g of notedExamples(scan.notedFindings ?? [], NOTED_EXAMPLES)) {
+                // One sentence for all of them is said once, on the check's line.
+                const first = g.examples[0]?.reason;
+                const shared = first && g.examples.every((f) => f.reason === first) ? first : '';
+                console.log(
+                  '    ' + chalk.dim(`${g.checkId}  ×${g.count}${shared ? `: ${shared}` : ''}`)
+                );
+                for (const f of g.examples) {
+                  const { reason, ...row } = f;
+                  printFindingRow(shared ? row : { ...row, reason }, true, true, previewWidth);
+                }
+                if (g.count > g.examples.length) {
+                  console.log(chalk.dim(`      … and ${g.count - g.examples.length} more`));
+                }
+              }
+            }
+            console.log('');
+          }
+
           // ── Inactive Shields — upsell, always last ─────────────────────────
           // hitShieldIds = shields with FINDINGS in this history (they render
           // their own sections above); this footer covers the rest. Split by
@@ -4442,7 +4657,7 @@ export function registerScanCommand(program: Command): void {
               .map((s) => s.shieldKey!)
           );
           const noHitShields = Object.keys(SHIELDS)
-            .filter((n) => !hitShieldIds.has(n))
+            .filter((n) => !hitShieldIds.has(n) && !APP_SHIELD_NAMES.has(n))
             .sort();
           const quietEnabled = noHitShields.filter((n) => enabledShieldSet.has(n));
           const emptyShields = noHitShields.filter((n) => !enabledShieldSet.has(n));
@@ -4468,9 +4683,13 @@ export function registerScanCommand(program: Command): void {
         }
 
         // ── Blast Radius detail ───────────────────────────────────────────────
-        // Note: Security Score itself is shown in the hero block at the top.
-        // This section is the per-file detail of what's exposed.
+        // The per-file detail of what's exposed; the score for it lives in
+        // `node9 posture` (fw#421).
         if (blast.reachable.length > 0 || blast.envFindings.length > 0) {
+          const width = labelColumnWidth([
+            ...blast.reachable.map((p) => p.label),
+            ...blast.envFindings.map((f) => f.key),
+          ]);
           console.log('  ' + chalk.dim('─'.repeat(70)));
           console.log(
             '  ' +
@@ -4485,7 +4704,7 @@ export function registerScanCommand(program: Command): void {
               console.log(
                 '    ' +
                   chalk.red('✗  ') +
-                  chalk.yellow(p.label.padEnd(38)) +
+                  chalk.yellow(p.label.padEnd(width)) +
                   chalk.dim(p.description)
               );
             }
@@ -4495,7 +4714,7 @@ export function registerScanCommand(program: Command): void {
               console.log(
                 '    ' +
                   chalk.red('✗  ') +
-                  chalk.yellow(f.key.padEnd(38)) +
+                  chalk.yellow(f.key.padEnd(width)) +
                   chalk.dim(f.patternName + ' in environment')
               );
             }
@@ -4509,6 +4728,15 @@ export function registerScanCommand(program: Command): void {
           console.log('');
         }
 
+        // ── The one machine score lives in posture (fw#421) ───────────────────
+        printAddonsBand(addons, '  ', historyPackages);
+        console.log(
+          chalk.dim('  Machine score: run ') +
+            chalk.cyan('node9 posture') +
+            chalk.dim(" for this machine's score and what to fix first.")
+        );
+        console.log('');
+
         // ── CTA ───────────────────────────────────────────────────────────────
         if (isWired) {
           console.log(chalk.green('  ✅ node9 is active — your future sessions are protected.'));
@@ -4520,7 +4748,7 @@ export function registerScanCommand(program: Command): void {
           if (drillDown) {
             console.log(
               chalk.dim('  Run ') +
-                chalk.cyan('node9 sessions --detail <session-id>') +
+                chalk.cyan('node9 report --session <session-id>') +
                 chalk.dim(' to see the full conversation for any session above.')
             );
           } else {

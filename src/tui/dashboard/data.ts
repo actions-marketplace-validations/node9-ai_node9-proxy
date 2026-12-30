@@ -14,8 +14,12 @@ import os from 'os';
 import path from 'path';
 import http from 'http';
 import { runBlast } from '../../cli/commands/blast.js';
+import { execFile } from 'child_process';
+import { runPosture, type PostureResult } from '../../posture/index.js';
+import { openHeadroom } from '../../posture/score.js';
 import { DAEMON_HOST, DAEMON_PORT, getInternalToken } from '../../auth/daemon.js';
 import { parseJSONLFile, type DailyEntry } from '../../costSync.js';
+import { APP_SHIELD_NAMES } from '@node9/policy-engine';
 import { SHIELDS, readActiveShields } from '../../shields.js';
 import { getConfig } from '../../config/index.js';
 import { NON_DECISION_SOURCES } from '../../audit/decision.js';
@@ -33,6 +37,8 @@ import {
   scanClaudeHistoryAsync,
   scanGeminiHistory,
   scanCodexHistory,
+  scanCopilotHistory,
+  scanAntigravityHistory,
 } from '../../cli/commands/scan.js';
 import {
   type ActivityEvent,
@@ -47,12 +53,8 @@ import {
   type SessionForensicAgg,
   type SessionShieldsAgg,
   type ShieldStatus,
+  type PostureSnapshot,
 } from './types.js';
-// Re-export computeProtection from the new neutral home so existing
-// monitor imports (e.g. views/report/index.tsx) keep working without
-// a call-site update. See src/protection.ts header for the move
-// rationale.
-export { computeProtection } from '../../protection.js';
 
 // ---------------------------------------------------------------------------
 // Audit log parsing — minimal copy of the report.ts helper.
@@ -191,7 +193,10 @@ export function aggregateAudit(
     if (e.mcpServer) mcpSet.add(e.mcpServer);
 
     const isAllow = e.decision === 'allow' || e.decision === 'observe-allow';
-    const isReview = e.decision === 'review';
+    // A memory write handed back to the agent (node9Firewall#536) is a
+    // `deny` row and not a block: counted with the reviews, as `node9
+    // report` and the daemon's report do through classifyDecision.
+    const isReview = e.decision === 'review' || e.checkedBy === 'memory-redirect';
     const isLoop = e.checkedBy === 'loop-detected';
     // DLP rules emit checkedBy values like `dlp-block`, `dlp-saas:aws`,
     // `response-dlp-aws`, etc. Substring check covers all variants.
@@ -207,7 +212,7 @@ export function aggregateAudit(
     if (!isAllow && !isReview) t.blocked++;
     toolMap.set(e.tool, t);
 
-    if (!isAllow && e.checkedBy) {
+    if (!isAllow && e.checkedBy && e.checkedBy !== 'memory-redirect') {
       blockMap.set(e.checkedBy, (blockMap.get(e.checkedBy) ?? 0) + 1);
     }
 
@@ -274,7 +279,8 @@ export function auditEntryToActivityEvent(e: AuditEntry, index: number): Activit
   const verdict: 'allow' | 'block' | 'review' | 'pending' =
     e.decision === 'allow' || e.decision === 'observe-allow'
       ? 'allow'
-      : e.decision === 'review'
+      : // A memory write handed back to the agent is not a block (see aggregateAudit).
+        e.decision === 'review' || e.checkedBy === 'memory-redirect'
         ? 'review'
         : 'block';
   return {
@@ -725,7 +731,8 @@ export function loadShieldStatus(): ShieldStatus {
       cfg.policySource === 'workspace' ? (cfg.policy.appliedShields ?? []) : readActiveShields()
     );
     const active = all.filter((n) => activeSet.has(n));
-    const inactive = all.filter((n) => !activeSet.has(n));
+    // An app shield turns on when node9 finds the app (node9Firewall#390).
+    const inactive = all.filter((n) => !activeSet.has(n) && !APP_SHIELD_NAMES.has(n));
     return { active, inactive };
   } catch {
     return { active: [], inactive: [] };
@@ -736,16 +743,72 @@ export function loadBlast(): BlastSnapshot {
   try {
     const r = runBlast();
     return {
-      score: r.score,
       paths: r.reachable.slice(0, 5).map((f) => ({
         label: shortenPath(f.full),
         description: f.description,
-        score: f.score,
       })),
       envFindings: r.envFindings.length,
     };
   } catch {
-    return { score: 100, paths: [], envFindings: 0 };
+    return { paths: [], envFindings: 0 };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Posture — the one machine score (fw#421). The same checks `node9 posture`
+// runs, in a child process (about a second); the caller refreshes it on the
+// blast cadence. Null when the run fails: the banner shows `—`.
+// ---------------------------------------------------------------------------
+
+/** The part of a PostureResult the snapshot needs; `posture --json` prints it. */
+export type PostureLike = Pick<PostureResult, 'score' | 'tier' | 'headline' | 'findings'>;
+
+/**
+ * Run `node9 posture --json` in a child process. The checks are synchronous
+ * fs and CPU work (a /proc walk, file reads, the gate self-test), so running
+ * them in this process would freeze the Ink render loop for about a second;
+ * a child keeps the dashboard responsive. Falls back to the in-process run
+ * when the CLI entry point is unknown or the child fails.
+ */
+export async function runPostureDetached(): Promise<PostureLike> {
+  const entry = process.argv[1];
+  if (entry && fs.existsSync(entry)) {
+    try {
+      const stdout = await new Promise<string>((resolve, reject) => {
+        execFile(
+          process.execPath,
+          [entry, 'posture', '--json'],
+          {
+            encoding: 'utf8',
+            timeout: 30_000,
+            maxBuffer: 8 * 1024 * 1024,
+            env: { ...process.env, NODE9_NO_AUTO_DAEMON: '1', NODE9_NO_TELEMETRY: '1' },
+          },
+          (err, out) => (err ? reject(err) : resolve(out))
+        );
+      });
+      return JSON.parse(stdout) as PostureLike;
+    } catch {
+      /* fall through to the in-process run */
+    }
+  }
+  return runPosture({ home: os.homedir(), cwd: process.cwd() });
+}
+
+export async function loadPosture(
+  run: () => Promise<PostureLike> = runPostureDetached
+): Promise<PostureSnapshot | null> {
+  try {
+    const r = await run();
+    return {
+      score: r.score,
+      tier: r.tier,
+      action: r.headline?.action ?? null,
+      headroom: openHeadroom(r.findings),
+      at: Date.now(),
+    };
+  } catch {
+    return null;
   }
 }
 
@@ -879,17 +942,27 @@ export function startScanWalk(onUpdate: (cache: ScanCache) => void): () => void 
       await yieldToEventLoop();
       if (cancelled) return;
 
-      const gemini = scanGeminiHistory(lookbackStart);
+      const gemini = await scanGeminiHistory(lookbackStart);
       if (cancelled) return;
       await yieldToEventLoop();
       if (cancelled) return;
 
-      const codex = scanCodexHistory(lookbackStart);
+      const codex = await scanCodexHistory(lookbackStart);
+      if (cancelled) return;
+      await yieldToEventLoop();
+      if (cancelled) return;
+
+      const copilot = await scanCopilotHistory(lookbackStart);
+      if (cancelled) return;
+      await yieldToEventLoop();
+      if (cancelled) return;
+
+      const antigravity = await scanAntigravityHistory(lookbackStart);
       if (cancelled) return;
 
       onUpdate({
         status: 'ready',
-        results: { claude, gemini, codex },
+        results: { claude, gemini, codex, copilot, antigravity },
         readyAt: Date.now(),
       });
     } catch (err) {
@@ -993,6 +1066,18 @@ function normalizeTs(ts: unknown): string {
  * Returns success on HTTP 200 OR 409 (race-loser conflict — another
  * approver got there first, which is still a resolved state).
  */
+
+/** The /decision body node9 monitor sends. Monitor is a person's channel.
+ *  Its trust key is node9 tail's "Trust 30m": it used to send persist with no
+ *  duration, which the daemon turned into a PERMANENT deny of the whole tool. */
+export function monitorDecisionBody(decision: 'allow' | 'deny' | 'trust'): Record<string, unknown> {
+  return {
+    decision,
+    source: 'monitor',
+    ...(decision === 'trust' && { trustDuration: '30m' }),
+  };
+}
+
 export function submitDecision(
   id: string,
   decision: 'allow' | 'deny' | 'trust'
@@ -1003,9 +1088,7 @@ export function submitDecision(
       resolve({ ok: false, error: 'daemon not running' });
       return;
     }
-    const bodyObj: Record<string, unknown> = { decision, source: 'dashboard' };
-    if (decision === 'trust') bodyObj.persist = true;
-    const body = JSON.stringify(bodyObj);
+    const body = JSON.stringify(monitorDecisionBody(decision));
     const req = http.request(
       {
         hostname: DAEMON_HOST,

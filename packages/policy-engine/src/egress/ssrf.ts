@@ -175,17 +175,67 @@ export function normalizeIpLiteral(host: string): string | null {
 
 // ── Tiers ───────────────────────────────────────────────────────────────────
 
-/** Tier 1, non-overridable: exact cloud metadata addresses. */
+/**
+ * Tier 1, non-overridable: exact cloud metadata addresses.
+ *
+ * Every entry is taken from the provider's own documentation (the page is
+ * named beside it), never from a list of attack strings: an address here can
+ * never be allowlisted, so it has to be one a provider says is its metadata
+ * or credential endpoint. Spelled in the canonical form normalizeIpLiteral
+ * returns (IPv6 lowercase, RFC 5952).
+ *
+ * An address inside 169.254.0.0/16 or fe80::/10 is blocked as link-local with
+ * or without a line here; naming it only makes the reason say what it is. The
+ * ones that NEED a line are those outside every tier: 192.0.0.192, the Alibaba
+ * address inside 100.64/10, and the IPv6 endpoints inside fc00::/7, which is
+ * deliberately not a tier.
+ */
 const METADATA_ADDRESSES = new Set([
-  '169.254.169.254', // AWS / Azure / DigitalOcean / OpenStack IMDS
-  '169.254.170.2', // AWS ECS task role
-  '168.63.129.16', // Azure WireServer
-  'fd00:ec2::254', // AWS IMDS over IPv6 (inside fc00::/7, which is NOT a tier)
+  // The shared IMDS address: AWS, Google Cloud, Azure, Oracle Cloud,
+  // DigitalOcean, OpenStack, IBM Cloud, Hetzner, Vultr, UpCloud, Exoscale,
+  // Huawei Cloud, Linode.
+  '169.254.169.254',
+  // AWS. EC2 IMDS over IPv6; the ECS task metadata and credentials endpoint;
+  // the EKS Pod Identity agent, both families.
+  // docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html
+  // docs.aws.amazon.com/AmazonECS/latest/developerguide/task-metadata-endpoint-v2.html
+  // docs.aws.amazon.com/eks/latest/userguide/pod-id-agent-setup.html
+  'fd00:ec2::254',
+  '169.254.170.2',
+  '169.254.170.23',
+  'fd00:ec2::23',
+  // Google Cloud, IPv6-only instances.
+  // cloud.google.com/compute/docs/metadata/querying-metadata
+  'fd20:ce::254',
+  // Azure WireServer.
+  // learn.microsoft.com/azure/virtual-network/what-is-ip-address-168-63-129-16
+  '168.63.129.16',
+  // Oracle Cloud Infrastructure on an IPv6-only VNIC, and Compute Classic,
+  // whose address is in no private or link-local range at all.
+  // docs.oracle.com/en-us/iaas/Content/Compute/Tasks/gettingmetadata.htm
+  // docs.oracle.com/en/cloud/iaas-classic/compute-iaas-cloud/stcsg/retrieving-instance-metadata.html
+  'fd00:c1::a9fe:a9fe',
+  '192.0.0.192',
   // Alibaba Cloud IMDS. It sits INSIDE 100.64/10, so before this line it was
   // classified as cgnat and therefore exemptable: one ssrfAllow entry opened a
   // live credential endpoint. It has to be named here, above the range check,
   // and it is the reason relaxing cgnat is safe.
+  // alibabacloud.com/help/en/ecs/user-guide/view-instance-metadata
   '100.100.100.200',
+  // Tencent Cloud (the addresses metadata.tencentyun.com stands for).
+  // cloud.tencent.com/document/product/248/44702
+  '169.254.0.23',
+  '169.254.10.10',
+  // Scaleway, both families.
+  // github.com/scaleway/docs-content: pages/instances/how-to/use-cloud-init.mdx
+  '169.254.42.42',
+  'fd00:42::42',
+  // Linode (Akamai) over IPv6.
+  // techdocs.akamai.com/cloud-computing/docs/access-the-metadata-service-api
+  'fd00:a9fe:a9fe::1',
+  // OpenStack over IPv6.
+  // docs.openstack.org/nova/latest/user/metadata.html
+  'fe80::a9fe:a9fe',
 ]);
 
 /** The tiers the `ssrfStrict` knob governs. A tier outside this set blocks on
@@ -209,8 +259,37 @@ export function ssrfReason(m: SsrfMatch, asWritten: string): string {
   );
 }
 
-/** Tier 1, non-overridable: the metadata names node9 cannot resolve to an address. */
-const METADATA_HOSTNAMES = new Set(['metadata.google.internal', 'metadata.goog', 'metadata']);
+/**
+ * Tier 1, non-overridable: the metadata names node9 cannot resolve to an
+ * address. Exact names only, each from the provider's own documentation or
+ * the provider's own code: a name here cannot be allowlisted, so a generic one
+ * that a project could use for a service of its own (CloudStack's
+ * `data-server`) is left out.
+ */
+const METADATA_HOSTNAMES = new Set([
+  // Google Cloud. cloud.google.com/compute/docs/metadata/querying-metadata
+  'metadata.google.internal',
+  'metadata.goog',
+  'metadata',
+  // Tencent Cloud. tencentcloud.com/document/product/213/4934
+  'metadata.tencentyun.com',
+  // Exoscale. community.exoscale.com/documentation/compute/cloud-init/
+  'metadata.exoscale.com',
+  // IBM Cloud VPC. cloud.ibm.com/docs/vpc?topic=vpc-imd-about
+  'api.metadata.cloud.ibm.com',
+  // Equinix Metal, and the name it had as Packet (the provider's own client:
+  // github.com/packethost/packngo, metadata/metadata.go at v0.2.0).
+  // docs.equinix.com/metal/server-metadata/metadata
+  'metadata.platformequinix.com',
+  'metadata.packet.net',
+  // AWS: the two names for the EC2 metadata service. Not in the EC2 user
+  // guide; AWS's own tooling lists them beside 169.254.169.254 as metadata
+  // hosts to refuse (github.com/aws/agentcore-cli, boxProfile.ts).
+  'instance-data',
+  'instance-data.ec2.internal',
+  // Rancher 1.x. rancher.com/docs/rancher/v1.6/en/rancher-services/metadata-service/
+  'rancher-metadata',
+]);
 
 const v4Octets = (a: string): number[] | null => {
   const p = a.split('.');
@@ -290,6 +369,37 @@ export interface SsrfVerdict extends SsrfMatch {
   host: string;
   binary: string;
   reason: string;
+  /** 'review' for a default-reachable address written in a disguised form
+   *  (`0x7f000001`, `127.1`, `[::ffff:127.0.0.1]`) while the strict tier is
+   *  off; 'block' everywhere else, as before. */
+  decision: 'block' | 'review';
+}
+
+/**
+ * Is `asWritten` a disguised spelling of `normalized`? Brackets around an IPv6
+ * literal and a trailing root dot are spelling, not disguise, and so is the
+ * dotted-decimal shorthand a developer types at a prompt (`127.1`, `10.1`;
+ * pinned reachable in ssrf-pins E3). What remains is what nobody types by
+ * hand: hex or octal components (`0x7f000001`, `0177.0.0.1`), a bare integer
+ * (`2130706433`), an IPv4-mapped or uncompressed IPv6 form.
+ */
+export function isDisguisedSpelling(asWritten: string, normalized: string): boolean {
+  let s = asWritten.trim().toLowerCase().replace(/\.$/, '');
+  if (s.startsWith('[') && s.endsWith(']')) s = s.slice(1, -1);
+  if (s === normalized) return false;
+  const parts = s.split('.');
+  const shorthand =
+    parts.length >= 2 && parts.length <= 3 && parts.every((p) => /^(?:0|[1-9][0-9]*)$/.test(p));
+  return !shorthand;
+}
+
+/** The sentence for a disguised spelling of an address reachable by default. */
+export function ssrfDisguisedReason(m: SsrfMatch, asWritten: string): string {
+  return (
+    `${asWritten} is ${TIER_REASON[m.tier]} written in a disguised form` +
+    (m.normalized ? ` (${m.normalized})` : '') +
+    '. Plain spellings of it are allowed; this one needs a look.'
+  );
 }
 
 export interface SsrfFloorOptions {
@@ -299,6 +409,10 @@ export interface SsrfFloorOptions {
   /** Opt-in tier 3: loopback and RFC1918. Off by default: a developer talks to
    *  those constantly (72 of 308 destinations on measured real history). */
   ssrfStrict?: boolean;
+  /** The egress policy's allowPrivate, when egress is enabled: an operator who
+   *  let private destinations through on purpose is not asked about a
+   *  disguised spelling of one (ssrf-pins V3). */
+  allowPrivate?: boolean;
 }
 
 /**
@@ -387,7 +501,8 @@ const TIER_REASON: Record<SsrfTier, string> = {
 };
 
 /**
- * The floor. Returns the first protected destination, or null.
+ * The floor. Returns the first destination it blocks, else the first it
+ * reviews, or null: a review can be approved, so it does not hide a block.
  *
  * Runs unconditionally: not gated on egress.enabled, mode, allow or allowPrivate.
  * The one thing that does switch it off is `node9 pause`, which returns before
@@ -397,19 +512,44 @@ export function ssrfFloor(
   tokens: ReadonlyArray<{ token: string; binary: string }>,
   opts: SsrfFloorOptions = {}
 ): SsrfVerdict | null {
+  let review: SsrfVerdict | null = null;
   for (const { token, binary } of tokens) {
     const m = classifySsrf(token);
     if (!m) continue;
-    // Tiers the strict knob governs: reachable by default, blocked when a user
-    // or an org turns the strict tier on. Everything not listed here blocks on
-    // every machine, always.
-    if (isStrictGatedTier(m.tier) && !opts.ssrfStrict) continue;
-    // An exemption applies to overridable tiers only. Tier 1 has no allow
-    // path, which is also what keeps a RANGE entry safe: the guard is per
-    // address, so exempting 100.64.0.0/10 leaves the Alibaba IMDS address
-    // inside it blocked.
-    if (m.overridable && ssrfExemptMatches(opts.ssrfAllow, m.normalized)) continue;
-    return { ...m, host: token, binary, reason: ssrfReason(m, token) };
+    const decision = ssrfFloorDecision(m, token, opts);
+    if (decision === null) continue;
+    if (decision === 'block')
+      return { ...m, host: token, binary, decision, reason: ssrfReason(m, token) };
+    review ??= { ...m, host: token, binary, decision, reason: ssrfDisguisedReason(m, token) };
   }
-  return null;
+  return review;
+}
+
+/**
+ * The floor's answer for one protected address, as written: block, review,
+ * or null (reachable). ONE function for the shell floor and the declared-URL
+ * floor, so `curl http://0x7f000001/` and the same URL through WebFetch get
+ * the same verdict.
+ *
+ * An exemption applies to overridable tiers only. Tier 1 has no allow path,
+ * which is also what keeps a RANGE entry safe: the guard is per address, so
+ * exempting 100.64.0.0/10 leaves the Alibaba IMDS address inside it blocked.
+ * Tiers the strict knob governs are reachable by default and blocked when a
+ * user or an org turns the strict tier on. A default-reachable address
+ * written in a form nobody types by hand (`0x7f000001`, `2130706433`,
+ * `[::ffff:127.0.0.1]`) is the classic filter evasion and is reviewed even
+ * with the strict tier off; `127.0.0.1` itself stays reachable for the dev
+ * server (fw#372 A9).
+ */
+export function ssrfFloorDecision(
+  m: SsrfMatch,
+  asWritten: string,
+  opts: SsrfFloorOptions
+): 'block' | 'review' | null {
+  if (m.overridable && ssrfExemptMatches(opts.ssrfAllow, m.normalized)) return null;
+  if (isStrictGatedTier(m.tier) && !opts.ssrfStrict) {
+    if (opts.allowPrivate || m.kind !== 'address' || !m.normalized) return null;
+    return isDisguisedSpelling(asWritten, m.normalized) ? 'review' : null;
+  }
+  return 'block';
 }

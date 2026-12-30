@@ -7,8 +7,25 @@
 // Read-only / classification-only, like `node9 posture`.
 
 import type { Command } from 'commander';
+import { readTelemetryChoice } from '../../telemetry-switch';
+import { telemetryTarget } from '../../telemetry-env';
 import chalk from 'chalk';
-import { scanRepo, scanTree, type OnProgress } from '../../ci-check';
+import {
+  addPackageFindings,
+  mergeAddedDeps,
+  packageRefsOf,
+  scanRepo,
+  scanTree,
+  type OnProgress,
+} from '../../ci-check';
+import {
+  addedDeps,
+  manifestSetOf,
+  readRefManifests,
+  readWorkingManifests,
+} from '../../ci-check/deps';
+import { checkAddedDeps, packageDeadline } from '../../ci-check/package-check';
+import type { NameCheck } from '../../supply-chain/check';
 import { readGitRefTree } from '../../ci-check/fetch';
 import { diffScans } from '../../ci-check/diff';
 import {
@@ -18,6 +35,12 @@ import {
   exitCodeForSeverity,
 } from '../../ci-check/render';
 import type { ScanDiff } from '../../ci-check/types';
+import {
+  buildScanRepoPing,
+  sendScanRepoPing,
+  telemetryDisabled,
+  SCAN_REPO_TELEMETRY_NOTICE,
+} from '../../ci-check/usage-ping';
 
 const SPIN = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
@@ -57,18 +80,76 @@ export function registerScanRepoCommand(program: Command): void {
       'also scan this git ref and report what the working tree INTRODUCED (local path targets only)'
     )
     .option(
+      '--no-package-check',
+      'do not ask npm, PyPI and OSV about the packages the agent surfaces name'
+    )
+    .option(
+      '--package-check-seconds <n>',
+      'how long the package lookups may run (default 60; names left out are reported)'
+    )
+    .option(
       '--fail-on-introduced',
       'exit non-zero only for findings this change introduced (requires --base)'
     )
     .action(
       async (
         target: string,
-        opts: { json?: boolean; markdown?: boolean; base?: string; failOnIntroduced?: boolean }
+        opts: {
+          json?: boolean;
+          markdown?: boolean;
+          base?: string;
+          failOnIntroduced?: boolean;
+          packageCheck?: boolean;
+          packageCheckSeconds?: string;
+        }
       ) => {
         const { onProgress, done } = makeProgress(target, !!(opts.json || opts.markdown));
+        const seconds =
+          opts.packageCheckSeconds !== undefined && /^\d+$/.test(opts.packageCheckSeconds.trim())
+            ? Number(opts.packageCheckSeconds)
+            : undefined;
+        if (opts.packageCheckSeconds !== undefined && seconds === undefined)
+          console.error(
+            'node9 scan-repo: --package-check-seconds takes a whole number of seconds; using the default'
+          );
         let res;
+        // The base scan without its lookups, kept for the diff below.
+        let baseScan: ReturnType<typeof scanTree> | null = null;
+        // One lookup per package for the head and the base scan (A1), and one deadline for
+        // every lookup of this run, counted from the first one.
+        let packages: { memo: Map<string, NameCheck>; deadline: number } | false = false;
+        let addedDepCheck: Awaited<ReturnType<typeof checkAddedDeps>> | null = null;
         try {
-          res = await scanRepo(target, onProgress);
+          // The repository is read first and the lookups run after it, so their time budget
+          // starts when they do.
+          res = await scanRepo(target, onProgress, false);
+          // The base tree is read before the head's lookups: the names the head has and the
+          // base has not are the ones this change adds, and they are asked first.
+          if (opts.base) {
+            const baseTree = readGitRefTree(target, opts.base);
+            baseScan = baseTree ? scanTree(baseTree) : null;
+          }
+          if (opts.packageCheck !== false) {
+            packages = { memo: new Map<string, NameCheck>(), deadline: packageDeadline(seconds) };
+            // A1 PR mode: the registry dependencies this change adds. They are asked before
+            // the head's names: a few names, and the ones the reviewer of this change needs.
+            if (opts.base) {
+              const headFiles = readWorkingManifests(target);
+              const baseFiles = readRefManifests(target, opts.base);
+              if (headFiles && baseFiles) {
+                const head = manifestSetOf(headFiles);
+                addedDepCheck = await checkAddedDeps(
+                  addedDeps(manifestSetOf(baseFiles), head),
+                  head,
+                  { deadline: packages.deadline }
+                );
+              }
+            }
+            res = await addPackageFindings(res, {
+              ...packages,
+              ...(baseScan ? { base: packageRefsOf(baseScan) } : {}),
+            });
+          }
         } finally {
           done();
         }
@@ -78,8 +159,52 @@ export function registerScanRepoCommand(program: Command): void {
         // false "nothing new".
         let diff: ScanDiff | undefined;
         if (opts.base) {
-          const baseTree = readGitRefTree(target, opts.base);
-          diff = diffScans(baseTree ? scanTree(baseTree) : null, res);
+          // The added dependencies exist only in the head, so the diff below reports every
+          // one of them as introduced.
+          if (addedDepCheck)
+            res = mergeAddedDeps(
+              res,
+              addedDepCheck.findings,
+              addedDepCheck.notes,
+              addedDepCheck.unanswered
+            );
+          // The base gets the same package step, or every package finding would read as new.
+          const base = baseScan
+            ? packages === false
+              ? baseScan
+              : await addPackageFindings(baseScan, packages)
+            : null;
+          diff = diffScans(base, res);
+          // ONE truth for every consumer (the JSON the Action reads, the renderers, the exit
+          // code): the head as the gate must see it. A suppression added in the same change
+          // is not honoured in the default gate either — `worst` is replaced, not just
+          // `worstIntroduced` (design G.1, 2026-09-27).
+          res = {
+            ...res,
+            findings: diff.honoured,
+            worst: diff.worstAll,
+            ...(res.suppressions
+              ? { suppressedCount: diff.honoured.filter((f) => f.suppressed).length }
+              : {}),
+          };
+        }
+
+        // A pull-request runner with no --base (an older Action ref, a hand-written workflow,
+        // `node9-version: latest` under an action that predates CI-5) cannot show that any
+        // suppression predates the PR, so none is honoured — the file is PR-controlled
+        // (review H.5, 2026-09-27). A local run, or a push event, applies the file as written.
+        if (!opts.base && process.env.GITHUB_BASE_REF && res.suppressedCount) {
+          const strict = diffScans(null, res);
+          res = {
+            ...res,
+            findings: strict.honoured,
+            worst: strict.worstAll,
+            suppressedCount: 0,
+            notes: [
+              ...res.notes,
+              'running on a pull request without --base, so no suppression can be shown to predate it and none is honoured. Pass --base <base sha> to honour suppressions that existed before this PR.',
+            ],
+          };
         }
 
         if (opts.json) {
@@ -100,6 +225,18 @@ export function registerScanRepoCommand(program: Command): void {
           opts.failOnIntroduced && diff
             ? exitCodeForSeverity(diff.worstIntroduced, diff.incomplete)
             : exitCodeFor(res);
+
+        // fw#388: the anonymous usage count, after the output so it can never delay or
+        // change it. `res` is the result as the user saw it. The notice goes to stderr
+        // in terminal mode only, so --json, --markdown and redirected output stay clean.
+        // `node9 telemetry off` (fw#503) stops this count too; CI has no choice
+        // file, so the env switches stay the way to turn it off there.
+        if (!telemetryDisabled() && readTelemetryChoice() !== 'off') {
+          await sendScanRepoPing(buildScanRepoPing(res, target), undefined, telemetryTarget());
+          if (!opts.json && !opts.markdown && process.stderr.isTTY) {
+            process.stderr.write(chalk.dim(SCAN_REPO_TELEMETRY_NOTICE) + '\n');
+          }
+        }
       }
     );
 }

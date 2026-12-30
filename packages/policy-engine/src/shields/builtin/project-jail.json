@@ -11,7 +11,8 @@
           "field": "command",
           "op": "matches",
           "value": "(cat|less|head|tail|bat|more|open|print|nano|vim|vi|emacs|code|type|grep|egrep|fgrep|rg|ag|ack|awk|gawk|sed|cut|tr|jq|yq|od|xxd|hexdump|strings|base64|sort|uniq|tac|nl|dd)\\s+.*?\\.ssh[\\/\\\\]",
-          "flags": "i"
+          "flags": "i",
+          "reading": "access"
         }
       ],
       "verdict": "block",
@@ -25,7 +26,8 @@
           "field": "command",
           "op": "matches",
           "value": "(cat|less|head|tail|bat|more|open|print|nano|vim|vi|emacs|code|type|grep|egrep|fgrep|rg|ag|ack|awk|gawk|sed|cut|tr|jq|yq|od|xxd|hexdump|strings|base64|sort|uniq|tac|nl|dd)\\s+.*?\\.aws[\\/\\\\]",
-          "flags": "i"
+          "flags": "i",
+          "reading": "access"
         }
       ],
       "verdict": "block",
@@ -38,8 +40,9 @@
         {
           "field": "command",
           "op": "matches",
-          "value": "(cat|less|head|tail|bat|more|open|print|nano|vim|vi|emacs|code|type|grep|egrep|fgrep|rg|ag|ack|awk|gawk|sed|cut|tr|jq|yq|od|xxd|hexdump|strings|base64|sort|uniq|tac|nl|dd)\\s+.*?\\.env(\\.(local|production|staging|development|production\\.local|staging\\.local|development\\.local))?(?=\\s|$|[;&|>)<])",
-          "flags": "i"
+          "value": "(cat|less|head|tail|bat|more|open|print|nano|vim?|emacs|code|type|[ef]?grep|rg|ag|ack|g?awk|sed|cut|tr|[jy]q|od|xxd|hexdump|strings|base64|sort|uniq|tac|nl|dd)\\s+.*?\\.env(\\.(local|production|staging|development)){0,2}(?=[\\s;&|>)<]|$)",
+          "flags": "i",
+          "reading": "access"
         }
       ],
       "verdict": "block",
@@ -52,8 +55,9 @@
         {
           "field": "command",
           "op": "matches",
-          "value": "(cat|less|head|tail|bat|more|open|print|nano|vim|vi|emacs|code|type|grep|egrep|fgrep|rg|ag|ack|awk|gawk|sed|cut|tr|jq|yq|od|xxd|hexdump|strings|base64|sort|uniq|tac|nl|dd)\\s+.*(credentials\\.json|\\.netrc|\\.npmrc|\\.docker[\\/\\\\]config\\.json|gcloud[\\/\\\\]credentials)",
-          "flags": "i"
+          "value": "(cat|less|head|tail|bat|more|open|print|nano|vim?|emacs|code|type|[ef]?grep|rg|ag|ack|g?awk|sed|cut|tr|[jy]q|od|xxd|hexdump|strings|base64|sort|uniq|tac|nl|dd)\\s+.*(credentials\\.json|\\.netrc|\\.npmrc|\\.docker[\\/\\\\]config\\.json|gcloud[\\/\\\\]credentials)",
+          "flags": "i",
+          "reading": "access"
         }
       ],
       "verdict": "review",
@@ -66,12 +70,26 @@
         {
           "field": "file_path",
           "op": "matches",
-          "value": "([\\/\\\\]\\.ssh([\\/\\\\]|$)|^\\.ssh[\\/\\\\])",
+          "value": "([\\/\\\\]\\.ssh(?:$|[\\/\\\\](?!(?:known_hosts(?:\\.old)?|authorized_keys2?|[^\\\\/]+\\.pub)$))|^\\.ssh[\\/\\\\](?!(?:known_hosts(?:\\.old)?|authorized_keys2?|[^\\\\/]+\\.pub)$))",
           "flags": "i"
         }
       ],
       "verdict": "block",
       "reason": "Reading SSH private keys is blocked by project-jail shield"
+    },
+    {
+      "name": "shield:project-jail:block-write-ssh-trust-files",
+      "tool": "!(read|read_file|grep|grep_search)",
+      "conditions": [
+        {
+          "field": "file_path",
+          "op": "matches",
+          "value": "(?:^|[\\/\\\\])\\.ssh[\\/\\\\](?:known_hosts(?:\\.old)?|authorized_keys2?|[^\\\\/]+\\.pub)$",
+          "flags": "i"
+        }
+      ],
+      "verdict": "block",
+      "reason": "Changing SSH keys and trusted hosts is blocked by project-jail shield"
     },
     {
       "name": "shield:project-jail:block-read-aws-any-tool",

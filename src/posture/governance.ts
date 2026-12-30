@@ -8,6 +8,7 @@
 import path from 'path';
 import { getConfig } from '../config';
 import type { CheckContext, Finding } from './types';
+import { policySourceOf, remedy } from './remedy';
 
 /** A canonical jailed credential file — the coverage probe reads it through
  *  the real DLP/jail layer to prove Data/Files are actually enforcing. */
@@ -70,25 +71,29 @@ export function checkApprovalConfig(ctx: CheckContext): Finding[] {
   const a = s.approvers ?? { native: false, browser: false, cloud: false, terminal: false };
   const hasChannel = a.native || a.browser || a.cloud || a.terminal || s.reviewChannel === 'ask';
 
-  // A zero timeout auto-denies EVERY review instantly (the shipped-then-fixed
-  // approvalTimeout=0 bug class) — surface it if a user set it.
-  if (s.approvalTimeoutMs === 0) {
-    return [
-      {
-        category: 'Approvals',
-        severity: 'high',
-        title: 'Approval timeout is 0 — every review auto-denies instantly',
-        what: 'A review request is denied the moment it is raised; no human ever sees it.',
-        why: '`settings.approvalTimeoutMs` is 0.',
-        who: 'Legitimate actions that need a human OK are silently blocked.',
-        detail: [],
-        owner: 'node9',
-        fix: 'Set a real approval timeout (e.g. 300000 ms) or clear it to use the default.',
-      },
-    ];
-  }
+  // A zero approval timeout means "no timer" everywhere: the hook arms none,
+  // and the daemon's card in node9 tail stays open (it used to deny every
+  // card the moment it opened). A review nobody answers waits until the
+  // agent's own hook timeout ends the hook.
+  const zeroTimeout: Finding[] =
+    s.approvalTimeoutMs === 0
+      ? [
+          {
+            category: 'Approvals',
+            severity: 'medium',
+            title: 'Approval timeout is 0: node9 never times a review out',
+            what: "A review waits for a person; node9's own timer is off.",
+            why: '`settings.approvalTimeoutMs` is 0.',
+            who: "With no one at the screen, the agent's hook timeout ends the review, and some agents then run the tool.",
+            detail: [],
+            owner: 'node9',
+            fix: 'Set a real approval timeout (e.g. 300000 ms) or clear it to use the default.',
+          },
+        ]
+      : [];
   if (!hasChannel) {
     return [
+      ...zeroTimeout,
       {
         category: 'Approvals',
         severity: 'high',
@@ -103,7 +108,7 @@ export function checkApprovalConfig(ctx: CheckContext): Finding[] {
     ];
   }
   // Wired → clean pass (✅), not a ⚠️ advisory on a good state.
-  return [];
+  return zeroTimeout;
 }
 
 /** TOOL GOVERNANCE — are any per-tool rules governing what agents may do? */
@@ -155,23 +160,24 @@ export function checkFiles(ctx: CheckContext): Finding[] {
   ];
 }
 
-/** COST — spend budgets (not yet a config field; an AVAILABLE hardening). */
-export function checkCost(_ctx: CheckContext): Finding[] {
-  // No budget field exists yet (cost governance is designed, unbuilt). Surface
-  // it as a low-weight AVAILABLE opportunity, not a genuine exposure.
+/** COST — a spend ceiling (behavior.cost-budget, node9Firewall#427): set, the
+ *  finding is covered; unset, an AVAILABLE hardening at low weight. */
+export function checkCost(ctx: CheckContext): Finding[] {
+  const budget = getConfig(ctx.cwd)?.policy?.costBudget ?? {};
+  if (budget.sessionUSD !== undefined || budget.dayUSD !== undefined) return [];
   return [
     {
       category: 'Cost',
       severity: 'advisory',
       title: 'No spend budget — a runaway agent’s cost is uncapped',
-      what: "node9 sees per-agent spend but can't yet stop a runaway loop by dollar/token budget.",
-      why: 'Budget enforcement is not configured (it ships with cost governance).',
+      what: 'node9 sees per-agent spend; without a ceiling nothing stops a runaway session by cost.',
+      why: 'behavior.cost-budget has no ceiling (tuning sessionUSD or dayUSD).',
       who: 'A looping agent can burn cost with nothing to cap it.',
       detail: [],
       owner: 'node9',
       node9Reduces: true,
       scoreWeight: 4,
-      fix: 'Cost budgets are on the roadmap; loop detection caps the worst runaways today.',
+      fix: `Set a ceiling for behavior.cost-budget (${remedy.budget(policySourceOf(ctx.cwd))}) and the check to review or block; loop detection caps the worst runaways today.`,
     },
   ];
 }

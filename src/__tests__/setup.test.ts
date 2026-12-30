@@ -9,8 +9,10 @@ import {
   setupGemini,
   setupAntigravity,
   setupCopilot,
+  setupVSCode,
   setupCursor,
   setupCodex,
+  codexHookCommands,
   setupOpencode,
   setupPi,
   setupHermes,
@@ -128,7 +130,10 @@ afterEach(() => {
 
 describe('setupClaude', () => {
   const hooksPath = path.join(os.homedir(), '.claude', 'settings.json');
-  const mcpPath = path.join(os.homedir(), '.claude', '.mcp.json');
+  // Claude Code's user-scope MCP servers live in ~/.claude.json. node9 edits
+  // that file through a temp file and a rename, so the write lands on mcpTmp.
+  const mcpPath = path.join(os.homedir(), '.claude.json');
+  const mcpTmp = `${mcpPath}.${process.pid}.tmp`;
 
   it('adds both hooks immediately on a fresh install — no prompt', async () => {
     const confirm = await getConfirm();
@@ -315,6 +320,40 @@ describe('setupClaude', () => {
     expect(confirm).toHaveBeenCalledTimes(1);
   });
 
+  // ~/.claude.json is Claude Code's own state file, and Claude Code rewrites
+  // it while it runs. Setup reads it, then waits on the wrap prompt. Writing
+  // back the copy it read would undo whatever Claude Code wrote meanwhile.
+  it('wraps into the file as it is after the prompt, not the copy read before it', async () => {
+    const node9Entry = { command: 'node9', args: ['mcp-server'] };
+    const github = { command: 'npx', args: ['-y', 'server-github'] };
+    const slack = { command: 'npx', args: ['-y', 'server-slack'] };
+    withExistingFile(mcpPath, {
+      numStartups: 1,
+      mcpServers: { node9: node9Entry, github, slack },
+    });
+    const confirm = await getConfirm();
+    confirm.mockImplementation(async () => {
+      // While the prompt is open, Claude Code saves its state, and the user
+      // removes one of the servers the prompt listed.
+      withExistingFile(mcpPath, {
+        numStartups: 2,
+        projects: { '/work/app': { allowedTools: ['Bash(ls:*)'] } },
+        mcpServers: { node9: node9Entry, github },
+      });
+      return true;
+    });
+
+    await setupClaude();
+
+    const written = writtenTo(mcpTmp);
+    expect(written.numStartups).toBe(2);
+    expect(written.projects).toEqual({ '/work/app': { allowedTools: ['Bash(ls:*)'] } });
+    expect(written.mcpServers.github.args[0]).toBe('mcp-gateway');
+    // Removed during the prompt: not brought back.
+    expect(written.mcpServers.slack).toBeUndefined();
+    expect(Object.keys(written.mcpServers).sort()).toEqual(['github', 'node9']);
+  });
+
   it('wraps MCP servers when user confirms', async () => {
     withExistingFile(mcpPath, {
       mcpServers: { github: { command: 'npx', args: ['-y', 'server-github'] } },
@@ -324,11 +363,14 @@ describe('setupClaude', () => {
 
     await setupClaude();
 
-    const written = writtenTo(mcpPath);
+    const written = writtenTo(mcpTmp);
     expect(written.mcpServers.github.command).toBe('node9');
-    // args use the mcp --upstream gateway format
+    // The gateway format, stamped with the config key at wrap time so the
+    // gateway reports "github" and not a name derived from the command.
     expect(written.mcpServers.github.args).toEqual([
       'mcp-gateway',
+      '--config-name',
+      'github',
       '--upstream',
       'npx -y server-github',
     ]);
@@ -345,7 +387,7 @@ describe('setupClaude', () => {
     confirm.mockResolvedValue(false);
 
     await setupClaude();
-    expect(writtenTo(mcpPath)).toBeNull();
+    expect(writtenTo(mcpTmp)).toBeNull();
   });
 
   it('skips MCP servers that are already wrapped', async () => {
@@ -359,7 +401,7 @@ describe('setupClaude', () => {
 
     await setupClaude();
     expect(confirm).not.toHaveBeenCalled();
-    expect(writtenTo(mcpPath)).toBeNull();
+    expect(writtenTo(mcpTmp)).toBeNull();
   });
 
   it('prints "already configured" when everything is in place', async () => {
@@ -537,13 +579,17 @@ describe('setupGemini', () => {
 describe('setupCursor', () => {
   const mcpPath = path.join(os.homedir(), '.cursor', 'mcp.json');
 
-  it('does not write hooks.json — Cursor does not support native hooks', async () => {
+  it('writes the native hooks to ~/.cursor/hooks.json without asking', async () => {
     const confirm = await getConfirm();
     await setupCursor();
 
     expect(confirm).not.toHaveBeenCalled();
-    // hooks.json must never be written
-    expect(writtenTo(path.join(os.homedir(), '.cursor', 'hooks.json'))).toBeNull();
+    const hooks = writtenTo(path.join(os.homedir(), '.cursor', 'hooks.json'));
+    expect(hooks.hooks.preToolUse[0].command).toBe('node9 check --agent cursor');
+    expect(hooks.hooks.beforeSubmitPrompt[0].command).toBe('node9 check --agent cursor');
+    expect(hooks.hooks.postToolUse[0].command).toBe('node9 log --agent cursor');
+    expect(hooks.hooks.stop[0].command).toBe('node9 log --agent cursor');
+    expect(hooks.hooks.beforeReadFile[0].command).toBe('node9 check --agent cursor');
   });
 
   it('prompts before wrapping existing MCP servers', async () => {
@@ -570,6 +616,8 @@ describe('setupCursor', () => {
     expect(written.mcpServers.brave.command).toBe('node9');
     expect(written.mcpServers.brave.args).toEqual([
       'mcp-gateway',
+      '--config-name',
+      'brave',
       '--upstream',
       'npx server-brave',
     ]);
@@ -594,7 +642,10 @@ describe('setupCursor', () => {
 
 describe('teardownClaude', () => {
   const hooksPath = path.join(os.homedir(), '.claude', 'settings.json');
-  const mcpPath = path.join(os.homedir(), '.claude', '.mcp.json');
+  // Claude Code's user-scope MCP servers live in ~/.claude.json. node9 edits
+  // that file through a temp file and a rename, so the write lands on mcpTmp.
+  const mcpPath = path.join(os.homedir(), '.claude.json');
+  const mcpTmp = `${mcpPath}.${process.pid}.tmp`;
 
   it('removes node9 PreToolUse and PostToolUse hook matchers', () => {
     withExistingFile(hooksPath, {
@@ -639,7 +690,7 @@ describe('teardownClaude', () => {
     expect(written.hooks.PreToolUse).toBeUndefined();
   });
 
-  it('unwraps node9-wrapped MCP servers in .claude/.mcp.json', () => {
+  it('unwraps node9-wrapped MCP servers in ~/.claude.json', () => {
     withExistingFile(mcpPath, {
       mcpServers: {
         myServer: { command: 'node9', args: ['mcp-gateway', '--upstream', 'npx -y some-mcp'] },
@@ -649,7 +700,7 @@ describe('teardownClaude', () => {
 
     teardownClaude();
 
-    const written = writtenTo(mcpPath);
+    const written = writtenTo(mcpTmp);
     expect(written.mcpServers.myServer.command).toBe('npx');
     expect(written.mcpServers.myServer.args).toEqual(['-y', 'some-mcp']);
     // Non-node9 server untouched
@@ -665,7 +716,7 @@ describe('teardownClaude', () => {
 
     teardownClaude();
 
-    const written = writtenTo(mcpPath);
+    const written = writtenTo(mcpTmp);
     expect(written.mcpServers.solo.command).toBe('my-binary');
     // No original args — should be omitted, not set to []
     expect(written.mcpServers.solo.args).toBeUndefined();
@@ -681,7 +732,7 @@ describe('teardownClaude', () => {
     teardownClaude();
     // node9 mcp-server entry is removed by removeNode9McpServer, not this loop
     // but with no other changes, verify graceful handling
-    expect(writtenTo(mcpPath)).not.toBeNull(); // node9 entry removed
+    expect(writtenTo(mcpTmp)).not.toBeNull(); // node9 entry removed
   });
 
   it('does nothing when settings.json has no node9 hooks', () => {
@@ -700,7 +751,7 @@ describe('teardownClaude', () => {
     // existsSync returns false (default beforeEach state) — no files present
     teardownClaude();
     expect(writtenTo(hooksPath)).toBeNull();
-    expect(writtenTo(mcpPath)).toBeNull();
+    expect(writtenTo(mcpTmp)).toBeNull();
   });
 
   it('does not throw when settings.json contains malformed JSON', () => {
@@ -862,7 +913,13 @@ describe('setupAntigravity', () => {
     expect(confirm).toHaveBeenCalledTimes(1);
     const written = writtenTo(mcpPath);
     expect(written.mcpServers.aws.command).toBe('node9');
-    expect(written.mcpServers.aws.args).toEqual(['mcp-gateway', '--upstream', 'npx server-aws']);
+    expect(written.mcpServers.aws.args).toEqual([
+      'mcp-gateway',
+      '--config-name',
+      'aws',
+      '--upstream',
+      'npx server-aws',
+    ]);
   });
 
   it('preserves foreign hooks in hooks.json (additive, never destructive)', async () => {
@@ -1052,8 +1109,43 @@ describe('setupCopilot', () => {
   });
 });
 
+describe('setupVSCode', () => {
+  it("writes the Copilot hooks too: VS Code's Copilot agent runs them", async () => {
+    await setupVSCode();
+    const written = writtenTo(path.join(os.homedir(), '.copilot', 'hooks', 'node9.json'));
+    expect(written.hooks.PreToolUse[0].command).toBe('node9 check --agent copilot');
+    expect(written.hooks.PostToolUse[0].command).toBe('node9 log --agent copilot');
+  });
+
+  it('does not tell the user VS Code has no hooks, now that it runs them', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    await setupVSCode();
+    const printed = logSpy.mock.calls.map((c) => String(c[0])).join('\n');
+    logSpy.mockRestore();
+    expect(printed).not.toMatch(/hooks are not supported/i);
+    expect(printed).not.toMatch(/MCP proxy wrapping only/i);
+    expect(printed).toMatch(/Copilot agent/);
+  });
+});
+
 describe('teardownCopilot', () => {
   const hooksPath = path.join(os.homedir(), '.copilot', 'hooks', 'node9.json');
+
+  it('says VS Code loses its hooks too when VS Code is installed', () => {
+    const unlinkSpy = vi.spyOn(fs, 'unlinkSync').mockImplementation(() => undefined);
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    withExistingFile(hooksPath, {
+      version: 1,
+      hooks: { PreToolUse: [{ type: 'command', command: 'node9 check --agent copilot' }] },
+    });
+    const vscodeDir = path.join(os.homedir(), '.vscode');
+    const exists = vi.mocked(fs.existsSync).getMockImplementation();
+    vi.mocked(fs.existsSync).mockImplementation((p) => String(p) === vscodeDir || !!exists?.(p));
+    teardownCopilot();
+    expect(logSpy.mock.calls.some((c) => String(c[0]).includes('agents add vscode'))).toBe(true);
+    logSpy.mockRestore();
+    unlinkSpy.mockRestore();
+  });
 
   it('deletes node9.json when node9 authored every hook', () => {
     const unlinkSpy = vi.spyOn(fs, 'unlinkSync').mockImplementation(() => undefined);
@@ -1574,6 +1666,12 @@ describe('setupCodex', () => {
 
     // PostToolUse for audit logging.
     expect(written.hooks.PostToolUse[0].hooks[0].command).toBe('node9 log');
+
+    // SessionStart: the session notice. Its payload has no turn_id, so the
+    // command names the agent.
+    expect(written.hooks.SessionStart).toEqual([
+      { hooks: [{ type: 'command', command: 'node9 check --agent codex', timeout: 30 }] },
+    ]);
   });
 
   it('does not re-add hooks that already point to node9', async () => {
@@ -1587,6 +1685,7 @@ describe('setupCodex', () => {
           ],
           UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'node9 check' }] }],
           PostToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: 'node9 log' }] }],
+          SessionStart: [{ hooks: [{ type: 'command', command: 'node9 check --agent codex' }] }],
         },
       },
       configToml: { mcp_servers: { node9: { command: 'node9', args: ['mcp-server'] } } },
@@ -1594,6 +1693,41 @@ describe('setupCodex', () => {
 
     await setupCodex();
     expect(writtenTo(hooksPath)).toBeNull();
+  });
+
+  it('adds the SessionStart hook to an install that predates it, without asking', async () => {
+    withExistingCodexFiles({
+      hooksJson: {
+        hooks: {
+          PreToolUse: [
+            { matcher: '^Bash$', hooks: [{ type: 'command', command: 'node9 check' }] },
+            { matcher: '^apply_patch$', hooks: [{ type: 'command', command: 'node9 check' }] },
+            { matcher: '^mcp__.*', hooks: [{ type: 'command', command: 'node9 check' }] },
+          ],
+          UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'node9 check' }] }],
+          PostToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: 'node9 log' }] }],
+          SessionStart: [{ hooks: [{ type: 'command', command: '/usr/bin/other-tool start' }] }],
+        },
+      },
+      configToml: { mcp_servers: { node9: { command: 'node9', args: ['mcp-server'] } } },
+    });
+    const confirm = await getConfirm();
+
+    await setupCodex();
+
+    expect(confirm).not.toHaveBeenCalled();
+    const written = writtenTo(hooksPath);
+    // The user's own SessionStart hook stays; node9's is added beside it.
+    expect(written.hooks.SessionStart).toEqual([
+      { hooks: [{ type: 'command', command: '/usr/bin/other-tool start' }] },
+      { hooks: [{ type: 'command', command: 'node9 check --agent codex', timeout: 30 }] },
+    ]);
+    // The entries that were there are untouched.
+    expect(written.hooks.PreToolUse).toHaveLength(3);
+  });
+
+  it('asks Codex to trust every command it writes, the SessionStart one included', () => {
+    expect(codexHookCommands()).toEqual(['node9 check', 'node9 log', 'node9 check --agent codex']);
   });
 
   it('adds node9 to a matcher owned by a foreign command instead of skipping it', async () => {
@@ -1784,6 +1918,8 @@ describe('setupCodex', () => {
     expect(written.mcp_servers.brave.command).toBe('node9');
     expect(written.mcp_servers.brave.args).toEqual([
       'mcp-gateway',
+      '--config-name',
+      'brave',
       '--upstream',
       'npx server-brave',
     ]);
@@ -1834,6 +1970,29 @@ describe('setupCodex', () => {
 
 describe('teardownCodex', () => {
   const configPath = path.join(os.homedir(), '.codex', 'config.toml');
+
+  it('removes the node9 SessionStart hook and keeps a foreign one', () => {
+    const hooksPath = path.join(os.homedir(), '.codex', 'hooks.json');
+    const hooksJson = JSON.stringify({
+      hooks: {
+        SessionStart: [
+          { hooks: [{ type: 'command', command: '/usr/bin/other-tool start' }] },
+          { hooks: [{ type: 'command', command: 'node9 check --agent codex' }] },
+        ],
+      },
+    });
+    vi.mocked(fs.existsSync).mockImplementation((p) => String(p) === hooksPath);
+    vi.mocked(fs.readFileSync).mockImplementation((p) => {
+      if (String(p) === hooksPath) return hooksJson;
+      throw new Error('not found');
+    });
+
+    teardownCodex();
+
+    expect(writtenTo(hooksPath).hooks.SessionStart).toEqual([
+      { hooks: [{ type: 'command', command: '/usr/bin/other-tool start' }] },
+    ]);
+  });
 
   it('removes node9 MCP server entry', () => {
     withExistingTomlFile(configPath, {

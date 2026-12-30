@@ -26,6 +26,14 @@ inputs:
     description: 'Post a sticky comment on the PR with the findings'
     required: false
     default: 'true'
+  package-check:
+    description: >-
+      Ask npm, PyPI and OSV about the packages the agent configuration names and, on a pull
+      request, about the dependencies the PR adds (malicious, not on the registry, removed,
+      look-alike). Only package names are sent, the same names an install sends. "false" turns
+      it off (needs node9-version 2.65.0 or later; older versions do not have the step).
+    required: false
+    default: 'true'
   node9-version:
     description: 'node9-ai version to run (pin for reproducibility; "latest" for newest)'
     required: false
@@ -34,17 +42,54 @@ inputs:
     description: 'Token for posting the comment + check-run (defaults to the job token)'
     required: false
     default: ${{ github.token }}
+  node9-upload-key:
+    description: >-
+      Repository upload key from the node9 dashboard (Repositories, Scan on every push).
+      When set, each push scan is also sent to that node9 workspace. Add `id-token: write`
+      to the job's existing permissions (keep `contents: read` and the others). Empty
+      (the default) sends nothing. Uploads never change the check result.
+    required: false
+    default: ''
+  node9-api-url:
+    description: "node9 API for uploads. Only https://api.node9.ai (the default) or node9's test deployment are accepted."
+    required: false
+    default: 'https://api.node9.ai'
+  telemetry:
+    description: >-
+      Send node9 an anonymous usage count for each run: the scanner version, the
+      operating system, that it ran from the Action, the worst severity, whether the scan
+      finished, and a hash of the repository's numeric GitHub id that node9 keeps only
+      inside a count. Never the repository name, a path, a finding or any code. Set to
+      false (or NODE9_NO_TELEMETRY=1 on the job) to turn it off.
+    required: false
+    default: 'true'
 
 runs:
   using: 'composite'
   steps:
+    # Decide first whether a scan here would mean anything. Under `pull_request_target`,
+    # checkout gets the BASE branch, so a scan would compare base with base and never see the
+    # PR — and checking out the PR head in that job (it holds secrets and a write token) is
+    # the exact pattern CI-2 flags. So: do not scan, and say so (neutral, never blocks).
+    - name: Check the event
+      id: guard
+      shell: bash
+      env:
+        EVENT: ${{ github.event_name }}
+      run: |
+        if [ "$EVENT" = "pull_request_target" ]; then
+          echo "skip=pull_request_target" >> "$GITHUB_OUTPUT"
+        fi
+
     # Self-contained: check out the repo so we have the config to scan. Idempotent
     # if the caller already checked out.
     - name: Check out repository
+      if: steps.guard.outputs.skip == ''
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+    # Always: comment.js needs Node even when the scan is skipped.
     - name: Set up Node
-      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: '22'
 
@@ -52,30 +97,93 @@ runs:
     # NOT in the object store — one extra shallow fetch of that single SHA is all the diff
     # needs. A failure here is deliberately non-fatal: the scan then reports that it could
     # not read the base, which degrades the gate to the strict absolute answer.
+    #
+    # The job checks out the merge commit, whose first parent is the base branch as it is now.
+    # The event's `base.sha` can be days older, and everything other people merged in between
+    # would then count as introduced by this PR. So the comparison is with that parent when the
+    # checkout is this PR's merge commit, and with `base.sha` for any other checkout.
     - name: Fetch the base commit
-      if: github.event.pull_request.base.sha != ''
-      shell: bash
-      run: |
-        git -C "$GITHUB_WORKSPACE" fetch --no-tags --depth=1 origin \
-          "${{ github.event.pull_request.base.sha }}" 2>/dev/null \
-          || echo "node9: could not fetch the base commit — the scan will report every finding."
-
-    - name: Run node9 agent-security scan
-      id: scan
+      id: base
+      if: steps.guard.outputs.skip == '' && github.event.pull_request.base.sha != ''
       shell: bash
       env:
         NODE9_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        NODE9_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      run: |
+        PARENTS="$(git -C "$GITHUB_WORKSPACE" cat-file -p HEAD 2>/dev/null \
+          | awk '/^$/ { exit } $1 == "parent" { printf "%s ", $2 }' || true)"
+        read -r FIRST SECOND REST <<< "$PARENTS" || true
+        if [ -n "${SECOND:-}" ] && [ -z "${REST:-}" ] && [ "$SECOND" = "$NODE9_HEAD_SHA" ]; then
+          NODE9_BASE_SHA="$FIRST"
+        fi
+        echo "sha=$NODE9_BASE_SHA" >> "$GITHUB_OUTPUT"
+        git -C "$GITHUB_WORKSPACE" fetch --no-tags --depth=1 origin "$NODE9_BASE_SHA" 2>/dev/null \
+          || echo "node9: could not fetch the base commit; the scan will report every finding."
+
+    - name: Run node9 agent-security scan
+      id: scan
+      if: steps.guard.outputs.skip == ''
+      shell: bash
+      env:
+        NODE9_PACKAGE_CHECK_INPUT: ${{ inputs.package-check }}
+        NODE9_BASE_SHA: ${{ steps.base.outputs.sha || github.event.pull_request.base.sha }}
+        NODE9_VERSION_INPUT: ${{ inputs.node9-version }}
+        NODE9_WILL_UPLOAD: ${{ github.event_name == 'push' && inputs.node9-upload-key != '' }}
+        # The anonymous usage count (fw#388): tells the CLI this run is the Action. The
+        # opt-out is decided in the script, so a NODE9_NO_TELEMETRY or DO_NOT_TRACK the
+        # caller set on the job is never overwritten by this step.
+        NODE9_USAGE_SOURCE: action
+        NODE9_TELEMETRY_INPUT: ${{ inputs.telemetry }}
       run: |
         set -euo pipefail
+        case "$NODE9_TELEMETRY_INPUT" in [Ff][Aa][Ll][Ss][Ee]) export NODE9_NO_TELEMETRY=1 ;; esac
+        # Uploads only: resolve the exact scanner version first and run that one,
+        # so the upload reports the version that really scanned. A range or a
+        # dist-tag resolves to its highest matching version (resolve-version.js,
+        # bounded at 30 s on every runner OS). Other runs keep the input as
+        # given, with no extra registry call. If npm cannot answer, the scan
+        # still runs with the input and the version stays unknown (the upload
+        # is then skipped; the check itself is unaffected).
+        VERSION=""
+        if [ "$NODE9_WILL_UPLOAD" = "true" ]; then
+          VERSION="$(node "${GITHUB_ACTION_PATH}/resolve-version.js" "$NODE9_VERSION_INPUT" || true)"
+        fi
+        SPEC="${VERSION:-$NODE9_VERSION_INPUT}"
         # Static, config-only scan of the checked-out workspace. Never fails this
         # step on a finding (the gate is applied by comment.js per fail-on).
         # `--base` is passed whenever the event has one, INCLUDING when the fetch above
         # failed: an unreadable base must be reported as such, not silently skipped.
         BASE_ARGS=()
         if [ -n "${NODE9_BASE_SHA:-}" ]; then BASE_ARGS=(--base "$NODE9_BASE_SHA"); fi
-        npx -y "node9-ai@${{ inputs.node9-version }}" scan-repo "$GITHUB_WORKSPACE" \
+        # Only "false" adds the flag, so a pinned older node9-version keeps working.
+        case "$NODE9_PACKAGE_CHECK_INPUT" in
+          [Ff][Aa][Ll][Ss][Ee]) BASE_ARGS+=(--no-package-check) ;;
+        esac
+        STARTED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        npx -y "node9-ai@${SPEC}" scan-repo "$GITHUB_WORKSPACE" \
           "${BASE_ARGS[@]}" --json > "${RUNNER_TEMP}/node9-result.json" || true
-        echo "result=${RUNNER_TEMP}/node9-result.json" >> "$GITHUB_OUTPUT"
+        COMPLETED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        {
+          echo "result=${RUNNER_TEMP}/node9-result.json"
+          echo "version=${VERSION}"
+          echo "started=${STARTED}"
+          echo "completed=${COMPLETED}"
+        } >> "$GITHUB_OUTPUT"
+
+    # Repository dashboard upload: push runs with a key only. Before the gate, so a
+    # failing gate cannot skip it; upload.js always exits 0, so it cannot fail the
+    # job either. The key is passed to this step alone.
+    - name: Send the scan to node9
+      if: steps.guard.outputs.skip == '' && github.event_name == 'push' && inputs.node9-upload-key != ''
+      shell: bash
+      env:
+        NODE9_UPLOAD_KEY: ${{ inputs.node9-upload-key }}
+        NODE9_API_URL: ${{ inputs.node9-api-url }}
+        NODE9_RESULT: ${{ steps.scan.outputs.result }}
+        NODE9_SCANNER_VERSION: ${{ steps.scan.outputs.version }}
+        NODE9_SCAN_STARTED_AT: ${{ steps.scan.outputs.started }}
+        NODE9_SCAN_COMPLETED_AT: ${{ steps.scan.outputs.completed }}
+      run: node "${GITHUB_ACTION_PATH}/upload.js" || true
 
     - name: Comment + gate
       shell: bash
@@ -86,4 +194,5 @@ runs:
         NODE9_FAIL_ON_SCOPE: ${{ inputs.fail-on-scope }}
         NODE9_COMMENT: ${{ inputs.comment }}
         NODE9_ANNOTATE: ${{ inputs.annotate }}
+        NODE9_SKIPPED: ${{ steps.guard.outputs.skip }}
       run: node "${GITHUB_ACTION_PATH}/comment.js"

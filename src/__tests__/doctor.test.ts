@@ -8,14 +8,29 @@ import { spawnSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { renderOpencodeShim } from '../setup-opencode-shim';
+import { shimBody } from '../node9-shim';
+import { codexUsedSince } from '../cli/commands/doctor';
 
 const CLI = path.resolve(__dirname, '../../dist/cli.js');
 const NODE = process.execPath;
 
 /** Run `node9 doctor` with an isolated HOME. Returns stdout+stderr and exit code. */
-function runDoctor(homeDir: string, cwd?: string): { output: string; exitCode: number } {
+function runDoctor(
+  homeDir: string,
+  cwd?: string,
+  extraEnv: Record<string, string> = {}
+): { output: string; exitCode: number } {
   const result = spawnSync(NODE, [CLI, 'doctor'], {
-    env: { ...process.env, HOME: homeDir, USERPROFILE: homeDir, NODE9_TESTING: '1' },
+    env: {
+      ...process.env,
+      HOME: homeDir,
+      USERPROFILE: homeDir,
+      NODE9_TESTING: '1',
+      XDG_CONFIG_HOME: '', // OpenCode's config dir must come from the temp HOME
+      CODEX_HOME: '', // Codex sessions must come from the temp HOME
+      ...extraEnv,
+    },
     cwd: cwd ?? homeDir,
     encoding: 'utf-8',
     timeout: 15000,
@@ -139,13 +154,111 @@ describe('node9 doctor — agent hooks section', () => {
     expect(output).toMatch(/Gemini CLI.*BeforeTool hook active/);
   });
 
-  it('passes Cursor via MCP (node9 wraps it through ~/.cursor/mcp.json, not a hook)', () => {
-    const home = path.join(tmpBase, 'cursor-ok');
+  it('warns when Cursor is protected only through MCP: its own tool calls are not checked (R5)', () => {
+    const home = path.join(tmpBase, 'cursor-mcp-only');
     writeJson(path.join(home, '.cursor', 'mcp.json'), {
       mcpServers: { node9: { command: 'node9', args: ['mcp-server'] } },
     });
     const { output } = runDoctor(home);
-    expect(output).toMatch(/Cursor.*MCP proxy active/);
+    expect(output).toMatch(/Cursor: only its MCP servers are checked/);
+    expect(output).toMatch(/node9 agents add cursor/);
+  });
+
+  it('warns when Cursor was wired by 2.80.x: the newer hooks are missing', () => {
+    const home = path.join(tmpBase, 'cursor-old-wiring');
+    const entry = (sub: string) => [{ command: `node9 ${sub} --agent cursor` }];
+    writeJson(path.join(home, '.cursor', 'hooks.json'), {
+      version: 1,
+      hooks: {
+        preToolUse: entry('check'),
+        beforeSubmitPrompt: entry('check'),
+        postToolUse: entry('log'),
+      },
+    });
+    const { output } = runDoctor(home);
+    expect(output).toMatch(/Cursor: hooks wired, but not stop, beforeReadFile/);
+  });
+
+  it('passes Cursor once its native hooks are wired', () => {
+    const home = path.join(tmpBase, 'cursor-hooks');
+    const entry = (sub: string) => [{ command: `node9 ${sub} --agent cursor` }];
+    writeJson(path.join(home, '.cursor', 'hooks.json'), {
+      version: 1,
+      hooks: {
+        preToolUse: entry('check'),
+        beforeSubmitPrompt: entry('check'),
+        postToolUse: entry('log'),
+        stop: entry('log'),
+        beforeReadFile: entry('check'),
+      },
+    });
+    const { output } = runDoctor(home);
+    expect(output).toMatch(/Cursor.*preToolUse hook active/);
+  });
+
+  // Issue #480: the file existing is not OpenCode loading it.
+  it('warns, not passes, when the OpenCode shim predates the OpenCode 2 shape', () => {
+    const home = path.join(tmpBase, 'opencode-old-shim');
+    const shim = path.join(home, '.config', 'opencode', 'plugins', 'node9.js');
+    fs.mkdirSync(path.dirname(shim), { recursive: true });
+    // The pre-#480 shim: v1 shape only, no shape marker.
+    fs.writeFileSync(
+      shim,
+      '// NODE9_SHIM_VERSION = "2.64.0"\nmodule.exports = { id: "node9", server: async () => ({}) };\n'
+    );
+    const { output } = runDoctor(home);
+    expect(output).toMatch(/OpenCode: node9 plugin is outdated\. OpenCode 2\.x refuses to load it/);
+    expect(output).toMatch(/node9 agents add opencode/);
+    expect(output).not.toMatch(/✅.*OpenCode/);
+  });
+
+  it('passes OpenCode when the shim carries the current shape', () => {
+    const home = path.join(tmpBase, 'opencode-new-shim');
+    const shim = path.join(home, '.config', 'opencode', 'plugins', 'node9.js');
+    fs.mkdirSync(path.dirname(shim), { recursive: true });
+    fs.writeFileSync(shim, renderOpencodeShim({ node9Argv: ['node9'], version: '0.0.0' }));
+    const { output } = runDoctor(home);
+    expect(output).toMatch(/✅.*OpenCode.*node9 plugin active/);
+  });
+
+  // Issue #480: a node9 hook whose binary is gone still read as "active".
+  it('warns about a dead node9 Claude hook next to a working one', () => {
+    const home = path.join(tmpBase, 'claude-dead-beside-live');
+    writeJson(path.join(home, '.claude', 'settings.json'), {
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: '.*',
+            hooks: [{ command: `"${home.replace(/\\/g, '/')}/.bun/bin/node9" check` }],
+          },
+          { matcher: '.*', hooks: [{ command: 'node9 check' }] },
+        ],
+      },
+    });
+    const { output } = runDoctor(home);
+    expect(output).toMatch(
+      /⚠️.*Claude Code: 1 node9 hook\(s\) point at a file that no longer exists/
+    );
+    expect(output).toMatch(/node9 agents add claude/);
+  });
+
+  it('fails when every node9 Claude PreToolUse hook is dead', () => {
+    const home = path.join(tmpBase, 'claude-all-dead');
+    writeJson(path.join(home, '.claude', 'settings.json'), {
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: '.*',
+            hooks: [{ command: `"${home.replace(/\\/g, '/')}/.bun/bin/node9" check` }],
+          },
+        ],
+      },
+    });
+    const { output, exitCode } = runDoctor(home);
+    // agent-wiring reads an all-dead install as unwired: no tick, a failure.
+    expect(output).not.toMatch(/✅.*Claude Code/);
+    expect(output).toMatch(/❌.*Claude Code.*hook missing/);
+    expect(exitCode).toBe(1);
   });
 });
 
@@ -424,12 +537,26 @@ describe('node9 doctor — Codex trust', () => {
     expect(output).toMatch(/Trust all and continue/);
   });
 
-  it('warns when trust entries exist but nothing from Codex has arrived since the rewrite', () => {
+  it('warns when Codex ran since the rewrite but nothing from it reached node9', () => {
     const home = codexHome('codex-unverified', trusted);
+    // A Codex session newer than hooks.json: Codex ran, and its hooks did not.
+    const day = path.join(home, '.codex', 'sessions', '2026', '12', '14');
+    fs.mkdirSync(day, { recursive: true });
+    const rollout = path.join(day, 'rollout-test.jsonl');
+    fs.writeFileSync(rollout, '{"type":"session_meta","payload":{"id":"s1"}}\n');
+    const later = new Date(Date.now() + 60_000);
+    fs.utimesSync(rollout, later, later);
     const { output } = runDoctor(home);
     expect(output).toMatch(/Codex — hooks written .*; no Codex activity has reached node9 since/);
     expect(output).toMatch(/NOT trusted/);
     expect(output).not.toMatch(/Codex — PreToolUse hook active/);
+  });
+
+  it('does not warn when Codex has not run since the hooks were written (fw#572)', () => {
+    const home = codexHome('codex-unused', trusted);
+    const { output } = runDoctor(home);
+    expect(output).toMatch(/Codex: hooks ready; Codex has not been used since they were written/);
+    expect(output).not.toMatch(/NOT trusted/);
   });
 
   it('passes only when a Codex audit row is newer than hooks.json', () => {
@@ -445,5 +572,187 @@ describe('node9 doctor — Codex trust', () => {
     const home = codexHome('codex-disabled', '[features]\nhooks = false\n');
     const { output } = runDoctor(home);
     expect(output).toMatch(/Codex — hooks wired but DISABLED/);
+  });
+});
+
+// ── MCP servers ──────────────────────────────────────────────────────────────
+// An MCP entry written as the bare `node9` starts on the Node the agent's PATH
+// holds. Under an old Node node9 refuses to run and the agent reports only
+// "failed to connect". The entry is still in the config, so every other
+// section read the agent as protected (found 2026-11-21, with 78 refusals in
+// hook-debug.log and a doctor that printed a tick for the agent).
+describe.skipIf(process.platform === 'win32')('node9 doctor — MCP servers', () => {
+  const iso = (msAgo: number) => new Date(Date.now() - msAgo).toISOString();
+  const HOUR = 60 * 60 * 1000;
+  const refusal = (when: string, sub: string) =>
+    `[${when}] UNSUPPORTED NODE (${sub}): node9: Node.js v18.19.1 (/usr/bin/node) cannot run node9; it needs Node.js 22.12 or later.`;
+  const bareServers = {
+    node9: { command: 'node9', args: ['mcp-server'] },
+    gmail: {
+      command: 'node9',
+      args: ['mcp-gateway', '--config-name', 'gmail', '--upstream', 'npx -y gmail-mcp'],
+    },
+  };
+  function homeWith(name: string, servers: Record<string, unknown>, log: string[] = []): string {
+    const home = path.join(tmpBase, name);
+    writeJson(path.join(home, '.node9', 'config.json'), { settings: { mode: 'standard' } });
+    writeJson(path.join(home, '.cursor', 'mcp.json'), { mcpServers: servers });
+    if (log.length > 0) {
+      fs.writeFileSync(path.join(home, '.node9', 'hook-debug.log'), log.join('\n') + '\n');
+    }
+    return home;
+  }
+  const section = (output: string): string => /MCP servers\n([\s\S]*?)\n\n/.exec(output)?.[1] ?? '';
+
+  it('warns about entries that depend on the agent PATH, and fails when node9 already refused to start', () => {
+    const quoted = refusal(iso(HOUR), 'mcp-gateway');
+    const home = homeWith('mcp-bare', bareServers, [
+      refusal(iso(9 * 24 * HOUR), 'mcp-gateway'), // older than 7 days
+      refusal(iso(2 * HOUR), 'mcp-server'),
+      refusal(iso(HOUR), 'mcp-gateway'),
+      refusal(iso(HOUR), 'check'), // a hook, not an MCP entry
+      `[${iso(HOUR)}] STDIN: ${JSON.stringify(`a prompt that quotes: ${quoted}`)}`,
+    ]);
+    const { output, exitCode } = runDoctor(home);
+    const mcp = section(output);
+    expect(mcp).toMatch(/⚠️ {2}2 node9 MCP entries start on whatever Node the agent's PATH holds/);
+    expect(mcp).toContain('Cursor: node9, gmail');
+    expect(mcp).toContain('Run: node9 heal');
+    expect(mcp).toMatch(
+      /❌ node9's MCP entries failed to start 2 times in the last 7 days: Node\.js v18\.19\.1 \(\/usr\/bin\/node\) is too old for node9/
+    );
+    expect(exitCode).toBe(1);
+  }, 20000);
+
+  it('only warns when nothing has failed: the entries may be working', () => {
+    const { output } = runDoctor(homeWith('mcp-bare-quiet', bareServers));
+    const mcp = section(output);
+    expect(mcp).toMatch(/2 node9 MCP entries start on whatever Node/);
+    expect(mcp).not.toContain('❌');
+  }, 20000);
+
+  it('passes once the entries start through a launcher that points somewhere', () => {
+    const home = path.join(tmpBase, 'mcp-launcher');
+    const launcher = path.join(home, '.node9', 'bin', 'node9');
+    const cli = path.join(home, 'cli.js');
+    writeJson(cli, {});
+    writeJson(path.join(home, '.node9', 'config.json'), { settings: { mode: 'standard' } });
+    // The refusals are from before the entries were moved.
+    fs.writeFileSync(
+      path.join(home, '.node9', 'hook-debug.log'),
+      refusal(iso(HOUR), 'mcp-gateway') + '\n'
+    );
+    fs.mkdirSync(path.dirname(launcher), { recursive: true });
+    fs.writeFileSync(
+      launcher,
+      `#!/bin/sh\nnode="${NODE}"\n[ -x "$node" ] || node=node\nexec "$node" "${cli}" "$@"\n`,
+      { mode: 0o755 }
+    );
+    writeJson(path.join(home, '.cursor', 'mcp.json'), {
+      mcpServers: {
+        node9: { command: launcher, args: ['mcp-server'] },
+        gmail: {
+          command: launcher,
+          args: ['mcp-gateway', '--config-name', 'gmail', '--upstream', 'npx -y gmail-mcp'],
+        },
+      },
+    });
+    const mcp = section(runDoctor(home).output);
+    expect(mcp).toContain(
+      `✅ node9 MCP entries: 2 start through ~/.node9/bin/node9 (Node: ${NODE})`
+    );
+    expect(mcp).toMatch(/✅ MCP entries failed to start on an old Node until 1 hour ago/);
+    expect(mcp).not.toContain('❌');
+    expect(mcp).not.toContain('⚠️');
+
+    // The same machine after the pinned Node was removed.
+    fs.writeFileSync(
+      launcher,
+      `#!/bin/sh\nnode="${path.join(home, 'gone', 'node')}"\n[ -x "$node" ] || node=node\nexec "$node" "${cli}" "$@"\n`,
+      { mode: 0o755 }
+    );
+    const stale = section(runDoctor(home).output);
+    expect(stale).toMatch(
+      /⚠️ {2}The node9 launcher points at a Node or a node9 that no longer exists/
+    );
+    expect(stale).toContain('Run: node9 init');
+    expect(stale).toMatch(/❌ node9's MCP entries failed to start 1 time in the last 7 days/);
+  }, 40000);
+
+  it('says so when an entry still fails and no config node9 reads explains it', () => {
+    const home = path.join(tmpBase, 'mcp-elsewhere');
+    const launcher = path.join(home, '.node9', 'bin', 'node9');
+    const cli = path.join(home, 'cli.js');
+    writeJson(cli, {});
+    writeJson(path.join(home, '.node9', 'config.json'), { settings: { mode: 'standard' } });
+    fs.mkdirSync(path.dirname(launcher), { recursive: true });
+    fs.writeFileSync(
+      launcher,
+      `#!/bin/sh\nnode="${NODE}"\n[ -x "$node" ] || node=node\nexec "$node" "${cli}" "$@"\n`,
+      { mode: 0o755 }
+    );
+    const config = path.join(home, '.cursor', 'mcp.json');
+    writeJson(config, { mcpServers: { node9: { command: launcher, args: ['mcp-server'] } } });
+    // The config was last changed a day ago; node9 refused to start a minute ago.
+    const dayAgo = new Date(Date.now() - 24 * HOUR);
+    fs.utimesSync(config, dayAgo, dayAgo);
+    fs.writeFileSync(
+      path.join(home, '.node9', 'hook-debug.log'),
+      refusal(iso(60_000), 'mcp-gateway') + '\n'
+    );
+    const mcp = section(runDoctor(home).output);
+    expect(mcp).toMatch(/⚠️ {2}A node9 MCP entry failed to start 1 time in the last 7 days/);
+    expect(mcp).toContain('project-scoped server');
+    expect(mcp).not.toContain('❌');
+  }, 20000);
+
+  it('prints no section on a machine with no node9 MCP entry and no refusal', () => {
+    const home = homeWith('mcp-none', { plain: { command: 'npx', args: ['plain-mcp'] } });
+    expect(runDoctor(home).output).not.toContain('MCP servers');
+  }, 20000);
+});
+
+// fw#572: run from the Claude app, doctor told the user node9 was missing and
+// to reinstall, while every hook ran through the shim's absolute paths.
+describe.skipIf(process.platform === 'win32')('node9 doctor — node9 not on PATH', () => {
+  it('is an info line, not a warning, when the hook shim is healthy', () => {
+    const home = fs.mkdtempSync(path.join(tmpBase, 'no-path-'));
+    const shim = path.join(home, '.node9', 'bin', 'hook');
+    fs.mkdirSync(path.dirname(shim), { recursive: true });
+    fs.writeFileSync(shim, shimBody('hook', NODE, CLI), { mode: 0o755 });
+    const { output } = runDoctor(home, undefined, { PATH: '/usr/bin:/bin' });
+    expect(output).toMatch(/node9 is not on this shell's PATH\. Agent hooks are not affected/);
+    expect(output).not.toMatch(/node9 not found in \$PATH/);
+    expect(output).not.toMatch(/not recognized|which: no node9/);
+  });
+
+  it('still warns when there is no hook shim', () => {
+    const home = fs.mkdtempSync(path.join(tmpBase, 'no-shim-'));
+    const { output } = runDoctor(home, undefined, { PATH: '/usr/bin:/bin' });
+    expect(output).toMatch(/node9 not found in \$PATH/);
+  });
+});
+
+describe('codexUsedSince', () => {
+  it('finds a rollout newer than the hooks, in sessions or the archive', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'n9-codex-'));
+    try {
+      const sessions = path.join(root, 'sessions');
+      const since = new Date(Date.now() - 60_000).toISOString();
+      expect(codexUsedSince(since, sessions)).toBe(false); // no directory at all
+      const old = path.join(sessions, '2026', '12', '01', 'rollout-old.jsonl');
+      fs.mkdirSync(path.dirname(old), { recursive: true });
+      fs.writeFileSync(old, '{}\n');
+      const past = new Date(Date.now() - 3_600_000);
+      fs.utimesSync(old, past, past);
+      expect(codexUsedSince(since, sessions)).toBe(false);
+      const archived = path.join(root, 'archived_sessions', 'rollout-new.jsonl');
+      fs.mkdirSync(path.dirname(archived), { recursive: true });
+      fs.writeFileSync(archived, '{}\n');
+      expect(codexUsedSince(since, sessions)).toBe(true);
+      expect(codexUsedSince(null, sessions)).toBe(true); // unknown: cautious
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

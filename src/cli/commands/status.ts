@@ -6,10 +6,17 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { getCredentials, getConfig, checkPause } from '../../core';
+import { projectFileStatus } from '../../notices/project-file-notice';
+import { localRulesInertLine } from '../../local-policy-notice';
 import { isDaemonRunning, probeDaemonHealth, DAEMON_PORT } from '../../auth/daemon';
 import { CURRENT_BUILD, describeBuildDrift } from '../../daemon/build-id';
 import { getAgentWiring } from '../../agent-wiring';
-import { assessCodexTrust } from '../../codex-trust';
+import {
+  agentVerdict,
+  NOTHING_TO_CHECK_LABEL,
+  uncheckedLabel,
+  wiringView,
+} from '../../agent-verdict';
 import { readSyncHealth, isPolicyStale } from '../../daemon/sync';
 import {
   isDaemonServiceInstalled,
@@ -18,6 +25,8 @@ import {
 } from '../../daemon/service';
 import { agoLabel } from '../../lib/relative-time';
 import { undoLeftoverPaths } from '../../utils/undo-leftovers';
+import { runPosture } from '../../posture';
+import { levelLabel } from '../render/level-label';
 
 // Renders one agent's wiring: a header, ✓/✗ rows for each hook event, and the
 // MCP-proxied server list (omitted when the agent has no MCP surface). Hook +
@@ -62,7 +71,15 @@ export function registerStatusCommand(program: Command): void {
 
       // ── Policy authority ────────────────────────────────────────────────────
       if (creds && settings.approvers.cloud) {
-        console.log(chalk.green('  ● Agent mode') + chalk.gray(' — cloud team policy enforced'));
+        console.log(
+          chalk.green('  ● Agent mode') +
+            chalk.gray(
+              mergedConfig.localPolicy?.kept
+                ? // fw#550 phase 0: the owner is the workspace's only member.
+                  ' · your local policy + workspace rules enforced'
+                : ' — cloud team policy enforced'
+            )
+        );
         // Policy-sync freshness: a stale/failing sync means this machine may be
         // enforcing an out-of-date cloud policy. Surfacing it is the whole point
         // of the sync-health fix (policy-sync-fix-spec.md D3).
@@ -139,25 +156,37 @@ export function registerStatusCommand(program: Command): void {
 
       // ── Configuration State ──────────────────────────────────────────────────
       console.log('');
-      // F5: `observe` is the mode where node9 enforces NOTHING (every
-      // block becomes a would-block), and a keyed machine applies a cloud
-      // observe verbatim — so an `else → standard` here reports the exact
-      // opposite of the truth on the one surface people check.
-      const modeLabel =
-        settings.mode === 'audit'
-          ? chalk.blue('audit')
-          : settings.mode === 'strict'
-            ? chalk.red('strict')
-            : settings.mode === 'observe'
-              ? chalk.magenta('observe (nothing is enforced)')
-              : chalk.white('standard');
+      const modeLabel = levelLabel(settings.mode);
       console.log(`  Mode:    ${modeLabel}`);
+      // The one machine score (fw#421): the same number `node9 posture`
+      // prints. About a second; on any failure the line is simply absent.
+      const posture = await runPosture().catch(() => null);
+      if (posture) {
+        const tier =
+          posture.tier === 'good'
+            ? chalk.green('Good')
+            : posture.tier === 'at-risk'
+              ? chalk.yellow('At risk')
+              : chalk.red('Critical');
+        console.log(
+          `  Score:   ${chalk.bold(`${posture.score}/100`)} (${tier})` +
+            chalk.gray('  · node9 posture for the breakdown')
+        );
+      }
 
       // I1: on a keyed machine the local config files are present but INERT
       // for policy — saying "Active" here would be a lie the user acts on.
       const wsGoverned = mergedConfig.policySource === 'workspace';
+      const localPolicy = mergedConfig.localPolicy;
       if (wsGoverned) {
         console.log(`  Policy:  ${chalk.cyan('Workspace config (app.node9.ai)')}`);
+        const inert = localRulesInertLine(localPolicy);
+        if (inert) console.log(`           ${chalk.yellow(inert)}`);
+      } else if (localPolicy?.kept) {
+        // fw#550 phase 0: the owner is the workspace's only member.
+        console.log(
+          `  Policy:  ${chalk.cyan('Your local config + workspace rules (you are the only member)')}`
+        );
       }
       const ignoredLabel = chalk.gray('Present — ignored (workspace config governs)');
       const projectConfig = path.join(process.cwd(), 'node9.config.json');
@@ -167,10 +196,15 @@ export function registerStatusCommand(program: Command): void {
           fs.existsSync(projectConfig)
             ? wsGoverned
               ? ignoredLabel
-              : chalk.green('Active (node9.config.json)')
+              : chalk.green('Active, adds protection only (node9.config.json)')
             : chalk.gray('Not present')
         }`
       );
+      // node9Firewall#445 item 2: what the project file did, by key path.
+      if (!wsGoverned) {
+        for (const line of projectFileStatus(getConfig().projectFile).slice(1))
+          console.log(`           ${chalk.gray(line)}`);
+      }
       console.log(
         `  Global:  ${
           fs.existsSync(globalConfig)
@@ -212,14 +246,26 @@ export function registerStatusCommand(program: Command): void {
             a.hooks.map((h) => ({ name: h.label, present: h.wired })),
             a.mcpServers
           );
-          if (a.id === 'codex' && a.hooks.some((h) => h.wired)) {
+          // The rule every wiring screen uses (agent-verdict.ts): an agent
+          // with no hooks is checked only through its MCP servers, so the
+          // list above is not the whole answer (node9-proxy#534).
+          const view = wiringView(a);
+          if (view.state === 'nothing-to-check') {
+            console.log(chalk.gray(`    ${NOTHING_TO_CHECK_LABEL}`));
+          } else if (view.unchecked > 0) {
+            console.log(
+              chalk.yellow(`    ⚠️  ${uncheckedLabel(view.unchecked)}. Run: ${a.setupCommand}`)
+            );
+          }
+          // The same verdict doctor and the dashboard use (agent-verdict.ts).
+          const t = agentVerdict(a, os.homedir()).codexTrust;
+          if (t) {
             // A ✓ above means the hook is in hooks.json — not that Codex runs
             // it. Codex skips any hook the user has not trusted, trust is keyed
             // to the file's content, and node9 rewrites that file on every
             // init/add/self-heal. This screen showed a clean ✓ on a machine
             // where Codex was running every command unchecked (2026-09-22).
             // Say what is actually known; never a tick for what is not.
-            const t = assessCodexTrust(os.homedir());
             if (t.state === 'observed') {
               console.log(
                 chalk.green(

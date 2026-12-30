@@ -66,6 +66,9 @@ describe('JAIL-15 — `$HOME` is judged like `~`, in every tier', () => {
     // the pattern slot still works on the resolved word
     [`grep -r TODO $HOME/.ssh`, 'block'],
     [`grep -n foo $HOME/.ssh/config`, 'block'],
+    // $PWD is the working directory: `$PWD/.env` is `./.env`
+    // (jail-indirect-reads design, 2026-11-02; was a documented gap here).
+    [`cat $PWD/.env`, 'block'],
   ])('%s -> %s', (c, want) => expect(v(c)).toBe(want));
 });
 
@@ -83,8 +86,6 @@ describe('JAIL-15 — what the expansion must NOT do', () => {
     [`cat \${HOME:-/tmp}/.ssh/id_rsa`, 'null'],
     [`cat \${HOME%/}/.ssh/id_rsa`, 'null'],
     [`cat \${#HOME}`, 'null'],
-    // any other variable is still dynamic (that is step 2, the assignment table)
-    [`cat $PWD/.env`, 'null'],
     [`cat $MYHOME/.ssh/id_rsa`, 'null'],
     // searching for the STRING is still a search
     [`grep -rn '$HOME/.ssh' docs/`, 'null'],
@@ -253,17 +254,24 @@ describe('JAIL-14a — the table survives a wrapper and an && chain', () => {
     // whole left subtree at every level. One pass that returns bare-ness up the
     // recursion took a 400-link spine from 1624ms to 102ms.
     const spine = (n: number) => `cat ${K}${' && true'.repeat(n)}`;
+    // CPU time, and the best of three: one pause on a busy CI runner is not
+    // the reader's cost. A new last word each time, so no reading is reused.
+    let run = 0;
     const ms = (c: string) => {
-      const t0 = Date.now();
-      expect(v(c)).toBe('block');
-      return Date.now() - t0;
+      const times = [1, 2, 3].map(() => {
+        const t0 = process.cpuUsage().user;
+        expect(v(`${c} && echo n${run++}`)).toBe('block');
+        return (process.cpuUsage().user - t0) / 1000;
+      });
+      return Math.min(...times);
     };
     ms(spine(50));
     const small = ms(spine(100));
     const large = ms(spine(400));
     // 4x the links must not cost 16x the time. Generous, so a slow machine does
-    // not make this flake; the quadratic shape was 10x over this bound.
-    expect(large).toBeLessThan(Math.max(small * 8, 400));
+    // not make this flake (461 ms on a loaded CI runner against a 400 ms floor,
+    // fw#411); the quadratic shape took 1624 ms, still over this bound.
+    expect(large).toBeLessThan(Math.max(small * 8, 1000));
   });
 });
 

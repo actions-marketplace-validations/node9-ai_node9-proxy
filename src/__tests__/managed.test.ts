@@ -304,6 +304,24 @@ describe('extractManagedConfig — the SSRF floor knobs survive the cache seam',
   });
 });
 
+describe('extractManagedConfig: the workspace agents switch survives the cache seam (#522 phase 4b)', () => {
+  // The body the backend sends when the switch is on and nothing else is
+  // managed (be/src/policy-sync/sync.service.ts: appended last).
+  it('keeps agentAutoWire: true, also as the only managed thing', () => {
+    expect(
+      extractManagedConfig({ managedConfig: { locked: [], agentAutoWire: true } } as never)
+    ).toEqual({ locked: [], agentAutoWire: true });
+  });
+
+  it('keeps nothing for any other value: the workspace only turns it on', () => {
+    for (const value of [false, 'true', 1, null, { on: true }]) {
+      expect(
+        extractManagedConfig({ managedConfig: { locked: [], agentAutoWire: value } } as never)
+      ).toBeUndefined();
+    }
+  });
+});
+
 describe('extractManagedConfig — reviewChannel + approvalTimeoutMs (Preferences v2)', () => {
   it('keeps a valid reviewChannel + numeric timeout', () => {
     const out = extractManagedConfig({
@@ -399,6 +417,40 @@ describe('extractManagedConfig — reviewChannel + approvalTimeoutMs (Preference
       mode: 'warn',
       roots: ['a', ' ', 'b'], // string-filtered only; BE resolver dedupes/trims
     });
+  });
+
+  it('keeps packageCheck per field; the 2.27.0 registrySignals:false reads as both off', () => {
+    const out = extractManagedConfig({
+      managedConfig: {
+        packageCheck: {
+          enabled: true,
+          onMalicious: 'review',
+          installScript: 'maybe',
+          maxAgeHours: 24,
+          allow: ['@acme/*', 7],
+          internal: ['@acme/*', 'acme-*', 7, ''],
+        },
+        locked: [],
+      },
+    });
+    expect(out?.packageCheck).toEqual({
+      enabled: true,
+      onMalicious: 'review',
+      maxAgeHours: 24,
+      allow: ['@acme/*'],
+      internal: ['@acme/*', 'acme-*'],
+    });
+    const legacy = extractManagedConfig({
+      managedConfig: { packageCheck: { registrySignals: false, newPackage: 'review' }, locked: [] },
+    });
+    expect(legacy?.packageCheck).toEqual({
+      newPackage: 'review',
+      installScript: 'off',
+      lookalike: 'off',
+    });
+    expect(
+      extractManagedConfig({ managedConfig: { packageCheck: { enabled: 'yes' }, locked: [] } })
+    ).toBeUndefined();
   });
 
   it('drops an invalid reviewChannel and a negative timeout', () => {
@@ -500,5 +552,41 @@ describe('managed commandChecks (floor + per-key locks)', () => {
       []
     );
     expect(out.rmAdvisory).toBe('block');
+  });
+});
+
+describe('extractManagedConfig: the monthly budget status (node9Firewall#427)', () => {
+  it('keeps a valid status and drops a malformed one', () => {
+    const status = {
+      month: '2026-11',
+      level: 90,
+      limitUSD: 150,
+      coveredProviders: ['OPENAI', 'x'],
+    };
+    const ok = extractManagedConfig({ managedConfig: { spendBudget: status } } as never);
+    expect(ok?.spendBudget).toEqual({ ...status, coveredProviders: ['OPENAI'] });
+    const bad = extractManagedConfig({
+      managedConfig: { spendBudget: { ...status, level: 50 } },
+    } as never);
+    expect(bad?.spendBudget).toBeUndefined();
+  });
+});
+
+describe('extractManagedConfig: the approved list of add-ons (node9Firewall#376)', () => {
+  it('keeps the list a sync carries, so the cache holds it', () => {
+    const addons = {
+      unapproved: 'review',
+      mcp: { 'npm:@acme/db-mcp': 'blocked' },
+      skills: { deploy: { decision: 'approved', hashes: ['a'.repeat(64)] } },
+      plugins: {},
+    };
+    expect(extractManagedConfig({ managedConfig: { addons } } as never)?.addons).toEqual(addons);
+  });
+
+  it('drops it when the sync carries none (a downgrade), and keeps nothing malformed', () => {
+    expect(extractManagedConfig({ managedConfig: { mode: 'standard' } } as never)?.addons).toBe(
+      undefined
+    );
+    expect(extractManagedConfig({ managedConfig: { addons: 'block' } } as never)).toBeUndefined();
   });
 });

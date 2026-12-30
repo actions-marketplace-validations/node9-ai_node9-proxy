@@ -16,6 +16,7 @@
  * + process.argv[1] to exercise the real path.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { spawnSync } from 'child_process';
 import fs from 'fs';
 import {
   fullPathCommand,
@@ -25,11 +26,23 @@ import {
   needsRewrite,
   isWindowsQuoteBrokenHook,
   isChurnProneHookForm,
+  isPathNodeHookForm,
+  pinsNode,
+  pinnedNode,
+  rewrittenHookCommand,
   isNode9StatusLine,
   hookShimPath,
   hookShimBody,
   ensureHookShim,
 } from '../setup.js';
+import {
+  shimPath,
+  shimBody,
+  ensureShims,
+  isShimTargetStale,
+  mcpLauncherArgv,
+  readyLauncherArgv,
+} from '../node9-shim.js';
 import os from 'os';
 import path from 'path';
 
@@ -101,6 +114,19 @@ describe('fullPathCommand', () => {
     expect(fullPathCommand('check', 'win32')).toBe('node9 check');
   });
 
+  it('uses the launcher on PATH for a one-line-installer install on Windows (fw#572)', () => {
+    // The installer's Node is private: `node` may not be on PATH at all, so
+    // the `node "<cli.js>"` form would fail every hook. The installer puts
+    // node9.cmd (and an sh script for Git Bash) on PATH instead.
+    restoreProcess = stubProcess(
+      'C:\\Users\\nadav\\.node9\\runtime\\node\\node.exe',
+      'C:\\Users\\nadav\\.node9\\runtime\\pkg\\node_modules\\@node9\\proxy\\dist\\cli.js'
+    );
+    expect(fullPathCommand('check', 'win32', 'C:\\Users\\nadav')).toBe('node9 check');
+    // Another user's home does not make it a script install.
+    expect(fullPathCommand('check', 'win32', 'C:\\Users\\other')).toMatch(/^node "/);
+  });
+
   it('never begins a Windows hook command with a quote (the cmd invariant)', () => {
     // One assertion standing for the whole class of regressions: whatever
     // shape this function grows on Windows, a leading quote reintroduces
@@ -152,8 +178,16 @@ describe('fullPathCommand', () => {
       `"${hookShimPath(home).replace(/\\/g, '/')}" log`
     );
     // And the space-bearing node path is quoted INSIDE the shim.
-    expect(fs.readFileSync(path.join(home, '.node9', 'bin', 'hook'), 'utf-8')).toContain(
-      'exec "/Users/Some User/.nvm/versions/node/v22.0.0/bin/node" "/Users/Some User/.npm-global/lib/node_modules/node9-ai/dist/cli.js" "$@"'
+    const shim = fs.readFileSync(path.join(home, '.node9', 'bin', 'hook'), 'utf-8');
+    expect(shim).toContain(
+      'node="/Users/Some User/.nvm/versions/node/v22.0.0/bin/node"\n[ -x "$node" ] || node=node\n'
+    );
+    expect(shim).toContain(
+      '\nexec "$node" "/Users/Some User/.npm-global/lib/node_modules/node9-ai/dist/cli.js" "$@"'
+    );
+    // The check for a node9 that is gone quotes the path too (node9Firewall#568).
+    expect(shim).toContain(
+      'if [ ! -e "/Users/Some User/.npm-global/lib/node_modules/node9-ai/dist/cli.js" ]'
     );
     fs.rmSync(home, { recursive: true, force: true });
   });
@@ -335,6 +369,10 @@ describe('needsRewrite (#185 follow-up)', () => {
     // this row used to hold up as correct is exactly the one that expires
     // Codex trust on every nvm switch, and it is migrated on purpose — see
     // the isChurnProneHookForm block.
+    // A global bin that is not JavaScript (pnpm's shell wrapper) stays as it is.
+    // realpath is pinned so the row does not depend on what this host has
+    // installed at /usr/local/bin.
+    vi.spyOn(fs, 'realpathSync').mockReturnValue('/usr/local/bin/node9');
     expect(needsRewrite('"/home/u/.node9/bin/hook" check', 'linux')).toBe(false);
     expect(needsRewrite('"/usr/local/bin/node9" check', 'linux')).toBe(false);
   });
@@ -447,6 +485,8 @@ describe('isChurnProneHookForm — migrating the pre-shim POSIX form', () => {
 
   it('does not flag the shim form, the bare form, or the global-binary form', () => {
     vi.spyOn(fs, 'existsSync').mockReturnValue(true);
+    // Not JavaScript behind the bin (see isPathNodeHookForm for the JS case).
+    vi.spyOn(fs, 'realpathSync').mockReturnValue('/usr/local/bin/node9');
     for (const cmd of [
       '"/home/u/.node9/bin/hook" check',
       'node9 check',
@@ -455,5 +495,360 @@ describe('isChurnProneHookForm — migrating the pre-shim POSIX form', () => {
       expect(isChurnProneHookForm(cmd, 'linux'), cmd).toBe(false);
       expect(needsRewrite(cmd, 'linux'), cmd).toBe(false);
     }
+  });
+});
+
+// The global-install hook ran through `#!/usr/bin/env node`, so the AGENT's PATH
+// picked the Node. A desktop agent whose PATH starts with an older system Node
+// (18 here) crashed every hook on load (ERR_REQUIRE_ESM from commander 15) and
+// the agent ran each tool call unchecked. The node that runs `node9 init` /
+// `agents add` is one that runs node9, so the hook now pins it in the shim.
+describe.skipIf(process.platform === 'win32')(
+  'global install: the hook pins the Node that wired it',
+  () => {
+    let root = '';
+    let restoreProcess: () => void = () => {};
+    let binLink = '';
+    let shWrapper = '';
+
+    beforeEach(() => {
+      // Earlier blocks leave fs spies in place; these rows need the real fs.
+      vi.restoreAllMocks();
+      vi.stubEnv('NODE9_TESTING', '');
+      root = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-global-'));
+      // npm / bun global layout: <prefix>/bin/node9 -> ../lib/node_modules/node9-ai/dist/cli.js
+      const cli = path.join(root, 'lib', 'node_modules', 'node9-ai', 'dist', 'cli.js');
+      fs.mkdirSync(path.dirname(cli), { recursive: true });
+      fs.writeFileSync(cli, '#!/usr/bin/env node\n');
+      fs.mkdirSync(path.join(root, 'bin'));
+      binLink = path.join(root, 'bin', 'node9');
+      fs.symlinkSync(cli, binLink);
+      // pnpm-style global bin: a shell script, not JavaScript. node cannot run it.
+      shWrapper = path.join(root, 'bin', 'node9-sh');
+      fs.writeFileSync(shWrapper, '#!/bin/sh\nexec node "$basedir/cli.js" "$@"\n', { mode: 0o755 });
+    });
+
+    afterEach(() => {
+      restoreProcess();
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    it('writes the shim with the running node for a bin that links to cli.js', () => {
+      restoreProcess = stubProcess('/opt/node-v25/bin/node', binLink);
+      const home = path.join(root, 'home');
+      expect(fullPathCommand('check', 'linux', home)).toBe(`"${hookShimPath(home)}" check`);
+      expect(fs.readFileSync(hookShimPath(home), 'utf-8')).toBe(
+        hookShimBody('/opt/node-v25/bin/node', binLink)
+      );
+    });
+
+    it('keeps the quoted bin for a wrapper that is not JavaScript (pnpm)', () => {
+      restoreProcess = stubProcess('/opt/node-v25/bin/node', shWrapper);
+      const home = path.join(root, 'home');
+      expect(fullPathCommand('check', 'linux', home)).toBe(`"${shWrapper}" check`);
+      expect(fs.existsSync(hookShimPath(home))).toBe(false);
+    });
+
+    it('pins node, never another runtime that happens to run setup', () => {
+      expect(pinsNode('/opt/node-v25/bin/node', binLink)).toBe(true);
+      expect(pinsNode('/usr/bin/nodejs', binLink)).toBe(true);
+      expect(pinsNode('/home/u/.bun/bin/bun', binLink)).toBe(false);
+      expect(pinsNode('/opt/node-v25/bin/node', shWrapper)).toBe(false);
+      // A .js path was always run with the current binary; that is unchanged.
+      expect(pinsNode('/home/u/.bun/bin/bun', '/opt/node9/dist/cli.js')).toBe(true);
+      restoreProcess = stubProcess('/home/u/.bun/bin/bun', binLink);
+      expect(fullPathCommand('check', 'linux', path.join(root, 'home'))).toBe(`"${binLink}" check`);
+    });
+
+    it('pins the node link beside the bin, which survives a package-manager upgrade', () => {
+      // Homebrew: <prefix>/bin/node -> Cellar/node/<ver>/bin/node, and
+      // process.execPath is the Cellar path that `brew upgrade` deletes.
+      const realNode = fs.realpathSync(process.execPath);
+      fs.symlinkSync(realNode, path.join(root, 'bin', 'node'));
+      expect(pinnedNode(realNode, binLink)).toBe(path.join(root, 'bin', 'node'));
+      // No node beside the bin (a checkout, a custom prefix): execPath itself.
+      expect(pinnedNode(realNode, path.join(root, 'lib', 'x', 'cli.js'))).toBe(realNode);
+      // A different node beside the bin is not the one that ran setup.
+      expect(pinnedNode('/opt/other/node', binLink)).toBe('/opt/other/node');
+    });
+
+    it('the shim falls back to the PATH node when the pinned one is gone', () => {
+      const home = path.join(root, 'home');
+      const cli = path.join(root, 'print-version.js');
+      fs.writeFileSync(cli, 'console.log("ran", process.argv.slice(2).join(" "));\n');
+      ensureHookShim(home, path.join(root, 'removed', 'node'), cli);
+      const r = spawnSync('sh', [hookShimPath(home), 'check', '--x'], {
+        encoding: 'utf-8',
+        env: { PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin` },
+      });
+      expect(r.error).toBeUndefined();
+      expect(r.status).toBe(0);
+      expect(r.stdout.trim()).toBe('ran check --x');
+    });
+
+    it('the shim runs the pinned node, not the first node on PATH', () => {
+      const home = path.join(root, 'home');
+      const cli = path.join(root, 'print-exec.js');
+      fs.writeFileSync(cli, 'console.log(process.execPath);\n');
+      // A decoy `node` first on PATH that would fail if it ran.
+      const decoyDir = path.join(root, 'decoy');
+      fs.mkdirSync(decoyDir);
+      fs.writeFileSync(path.join(decoyDir, 'node'), '#!/bin/sh\nexit 42\n', { mode: 0o755 });
+      ensureHookShim(home, process.execPath, cli);
+      const r = spawnSync('sh', [hookShimPath(home)], {
+        encoding: 'utf-8',
+        env: { PATH: `${decoyDir}:/usr/bin:/bin` },
+      });
+      expect(r.error).toBeUndefined();
+      expect(r.status).toBe(0);
+      expect(fs.realpathSync(r.stdout.trim())).toBe(fs.realpathSync(process.execPath));
+    });
+
+    it('keeps what the user added after the subcommand when it rewrites', () => {
+      restoreProcess = stubProcess('/opt/node-v25/bin/node', binLink);
+      vi.stubEnv('HOME', path.join(root, 'home'));
+      const home = path.join(root, 'home');
+      const shim = hookShimPath(home);
+      const spy = vi.spyOn(os, 'homedir').mockReturnValue(home);
+      expect(rewrittenHookCommand(`"${binLink}" check --no-ask`, 'check')).toBe(
+        `"${shim}" check --no-ask`
+      );
+      expect(rewrittenHookCommand(`${binLink} log --agent pi`, 'log')).toBe(
+        `"${shim}" log --agent pi`
+      );
+      // Nothing node9 recognises: the fallback subcommand.
+      expect(rewrittenHookCommand('something else', 'check')).toBe(`"${shim}" check`);
+      spy.mockRestore();
+    });
+
+    it('does not flag the PATH-node form when setup runs under bun (no churn)', () => {
+      expect(isPathNodeHookForm(`"${binLink}" check`, 'linux', '/home/u/.bun/bin/bun')).toBe(false);
+    });
+
+    it('Codex keeps the bin form: its hooks are trusted by their exact text', () => {
+      restoreProcess = stubProcess('/opt/node-v25/bin/node', binLink);
+      const home = path.join(root, 'home');
+      expect(fullPathCommand('check', 'linux', home, { pinGlobalBin: false })).toBe(
+        `"${binLink}" check`
+      );
+      // A cli.js path still goes through the shim, as before.
+      restoreProcess();
+      restoreProcess = stubProcess('/opt/node-v25/bin/node', '/opt/node9/dist/cli.js');
+      expect(fullPathCommand('check', 'linux', home, { pinGlobalBin: false })).toBe(
+        `"${hookShimPath(home)}" check`
+      );
+    });
+
+    it('reads the older shim body (exec "<node>" "<cli>") too', () => {
+      const home = path.join(root, 'home');
+      const shim = hookShimPath(home);
+      fs.mkdirSync(path.dirname(shim), { recursive: true });
+      fs.writeFileSync(
+        shim,
+        `#!/bin/sh\nexec "${path.join(root, 'gone', 'node')}" "${binLink}" "$@"\n`
+      );
+      expect(isStaleHookCommand(`"${shim}" check`)).toBe(true);
+      fs.writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "${binLink}" "$@"\n`);
+      expect(isStaleHookCommand(`"${shim}" check`)).toBe(false);
+    });
+
+    it('migrates the PATH-node global form on the next setup run', () => {
+      for (const cmd of [
+        `"${binLink}" check`,
+        `"${binLink}" log`,
+        `"${binLink}" hud`,
+        // The unquoted pre-#185 form, still in configs that never re-ran setup.
+        `${binLink} check`,
+        `${binLink} log`,
+      ]) {
+        expect(isPathNodeHookForm(cmd, 'linux'), cmd).toBe(true);
+        expect(needsRewrite(cmd, 'linux'), cmd).toBe(true);
+      }
+    });
+
+    it('does not migrate a wrapper, the shim, the two-path form, or Windows', () => {
+      const home = path.join(root, 'home');
+      ensureHookShim(home, process.execPath, binLink);
+      for (const cmd of [
+        `"${shWrapper}" check`,
+        `"${hookShimPath(home)}" check`,
+        `"${process.execPath}" "${binLink}" check`,
+        'node9 check',
+      ]) {
+        expect(isPathNodeHookForm(cmd, 'linux'), cmd).toBe(false);
+      }
+      expect(isPathNodeHookForm(`"${binLink}" check`, 'win32')).toBe(false);
+    });
+
+    it('reads a shim whose node is gone as stale, so setup rewrites it', () => {
+      const home = path.join(root, 'home');
+      ensureHookShim(home, path.join(root, 'removed-nvm', 'node'), binLink);
+      const cmd = `"${hookShimPath(home)}" check`;
+      expect(isStaleHookCommand(cmd)).toBe(true);
+      expect(needsRewrite(cmd, 'linux')).toBe(true);
+      // A live shim stays as it is: no churn on a working hook.
+      ensureHookShim(home, process.execPath, binLink);
+      expect(isStaleHookCommand(cmd)).toBe(false);
+      expect(needsRewrite(cmd, 'linux')).toBe(false);
+    });
+  }
+);
+
+// MCP entries get a file of their own beside the hook shim: ~/.node9/bin/node9.
+// The same script, so node9's own server and every wrapped server start on the
+// Node that ran setup. Written as the bare `node9`, they started on the Node
+// the agent's PATH held, and under an old one neither came up (2026-11-21).
+describe.skipIf(process.platform === 'win32')('the launcher beside the hook shim', () => {
+  let home = '';
+  let restoreProcess: () => void = () => {};
+  const NODE_PATH = '/opt/node-v25/bin/node';
+  const CLI_PATH = '/opt/node9/dist/cli.js';
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.stubEnv('NODE9_TESTING', '');
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-launcher-'));
+  });
+
+  afterEach(() => {
+    restoreProcess();
+    restoreProcess = () => {};
+    vi.unstubAllEnvs();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  it('ensureShims writes both files, executable, and nothing on a second call', () => {
+    expect(ensureShims(home, NODE_PATH, CLI_PATH)).toBe(true);
+    const hook = shimPath('hook', home);
+    const launcher = shimPath('node9', home);
+    expect(hook).toBe(path.join(home, '.node9', 'bin', 'hook'));
+    expect(launcher).toBe(path.join(home, '.node9', 'bin', 'node9'));
+    expect(fs.statSync(hook).mode & 0o777).toBe(0o755);
+    expect(fs.statSync(launcher).mode & 0o777).toBe(0o755);
+
+    const before = [fs.statSync(hook).mtimeMs, fs.statSync(launcher).mtimeMs];
+    expect(ensureShims(home, NODE_PATH, CLI_PATH)).toBe(false);
+    expect([fs.statSync(hook).mtimeMs, fs.statSync(launcher).mtimeMs]).toEqual(before);
+
+    // A Node upgrade rewrites both bodies; the paths agents hold do not move.
+    expect(ensureShims(home, '/opt/node-v26/bin/node', CLI_PATH)).toBe(true);
+    expect(fs.readFileSync(hook, 'utf-8')).toContain('node="/opt/node-v26/bin/node"');
+    expect(fs.readFileSync(launcher, 'utf-8')).toContain('node="/opt/node-v26/bin/node"');
+  });
+
+  it('writes the missing one when only the hook shim is there (an upgrade)', () => {
+    ensureHookShim(home, NODE_PATH, CLI_PATH);
+    const hookMtime = fs.statSync(shimPath('hook', home)).mtimeMs;
+    expect(fs.existsSync(shimPath('node9', home))).toBe(false);
+    expect(ensureShims(home, NODE_PATH, CLI_PATH)).toBe(true);
+    expect(fs.existsSync(shimPath('node9', home))).toBe(true);
+    expect(fs.statSync(shimPath('hook', home)).mtimeMs).toBe(hookMtime);
+  });
+
+  // Every machine holds this file. A changed byte rewrites it on each of them.
+  it('keeps the hook shim body byte for byte', () => {
+    const expected =
+      '#!/bin/sh\n' +
+      '# node9 hook shim \u2014 written by `node9 init` / `node9 agents add`. Do not edit.\n' +
+      '# Agents call this fixed path; node9 rewrites the lines below on upgrade so\n' +
+      '# the hook command they trusted never changes (Codex keys trust to it).\n' +
+      "# The node that ran setup runs node9, whatever the agent's PATH holds. If an\n" +
+      '# upgrade removed it, the first node on PATH does, as a global install would.\n' +
+      'node="/opt/node-v25/bin/node"\n' +
+      '[ -x "$node" ] || node=node\n' +
+      // node9 or its Node is gone (node9Firewall#568): say so, and stop the
+      // call where the machine stops unchecked calls.
+      'if [ ! -e "/opt/node9/dist/cli.js" ] || ! command -v "$node" >/dev/null 2>&1; then\n' +
+      '  echo "node9 cannot run: it or its Node was removed, but its hooks are still installed, so this call was not checked. Reinstall: npm install -g node9-ai. Or remove the hooks: npx node9-ai uninstall" >&2\n' +
+      '  d="${0%/*}/.."\n' +
+      '  if [ "$NODE9_ON_HOOK_ERROR" = block ] || grep -qs \'"onHookError"[[:space:]]*:[[:space:]]*"block"\' "$d/config.json" "$d/rules-cache.json"; then\n' +
+      '    exit 2\n' +
+      '  fi\n' +
+      '  exit 1\n' +
+      'fi\n' +
+      'exec "$node" "/opt/node9/dist/cli.js" "$@"\n';
+    expect(shimBody('hook', NODE_PATH, CLI_PATH)).toBe(expected);
+    expect(hookShimBody(NODE_PATH, CLI_PATH)).toBe(expected);
+  });
+
+  it('gives the launcher the same three lines that run node9', () => {
+    const lines = (body: string) => body.split('\n').filter((l) => !l.startsWith('# '));
+    expect(lines(shimBody('node9', NODE_PATH, CLI_PATH))).toEqual(
+      lines(shimBody('hook', NODE_PATH, CLI_PATH))
+    );
+    expect(shimBody('node9', NODE_PATH, CLI_PATH)).toContain('# node9 launcher');
+  });
+
+  it('fullPathCommand writes the launcher with the hook shim', () => {
+    restoreProcess = stubProcess(NODE_PATH, CLI_PATH);
+    fullPathCommand('check', 'linux', home);
+    expect(fs.readFileSync(shimPath('node9', home), 'utf-8')).toBe(
+      shimBody('node9', NODE_PATH, CLI_PATH)
+    );
+  });
+
+  it('isShimTargetStale reads the launcher as it reads the hook shim', () => {
+    const cli = path.join(home, 'cli.js');
+    fs.writeFileSync(cli, '');
+    ensureShims(home, process.execPath, cli);
+    expect(isShimTargetStale(shimPath('node9', home))).toBe(false);
+    ensureShims(home, path.join(home, 'gone', 'node'), cli);
+    expect(isShimTargetStale(shimPath('node9', home))).toBe(true);
+    ensureShims(home, process.execPath, path.join(home, 'gone.js'));
+    expect(isShimTargetStale(shimPath('node9', home))).toBe(true);
+    // No file is not stale: there is nothing to rewrite.
+    expect(isShimTargetStale(path.join(home, 'absent'))).toBe(false);
+  });
+
+  it('mcpLauncherArgv is the launcher, written by the call', () => {
+    restoreProcess = stubProcess(NODE_PATH, CLI_PATH);
+    expect(mcpLauncherArgv(home)).toEqual([shimPath('node9', home)]);
+    expect(fs.readFileSync(shimPath('node9', home), 'utf-8')).toBe(
+      shimBody('node9', NODE_PATH, CLI_PATH)
+    );
+  });
+
+  it('mcpLauncherArgv keeps a bin that is not JavaScript, and the bare name in tests', () => {
+    // pnpm writes a shell wrapper: node cannot run it, so it is the command itself.
+    const wrapper = path.join(home, 'pnpm', 'node9');
+    fs.mkdirSync(path.dirname(wrapper), { recursive: true });
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec node "$basedir/cli.js" "$@"\n', { mode: 0o755 });
+    restoreProcess = stubProcess(NODE_PATH, wrapper);
+    expect(mcpLauncherArgv(home)).toEqual([wrapper]);
+    expect(fs.existsSync(shimPath('node9', home))).toBe(false);
+
+    vi.stubEnv('NODE9_TESTING', '1');
+    expect(mcpLauncherArgv(home)).toEqual(['node9']);
+  });
+
+  // Setup skips what it reads as node9's and wraps the rest. An entry node9
+  // wrote but does not read back would be wrapped on the next run.
+  it('mcpLauncherArgv never returns a command node9 would not read back as its own', () => {
+    const odd = path.join(home, 'bin', 'n9-wrapper');
+    fs.mkdirSync(path.dirname(odd), { recursive: true });
+    fs.writeFileSync(odd, '#!/bin/sh\nexec node "$basedir/cli.js" "$@"\n', { mode: 0o755 });
+    restoreProcess = stubProcess(NODE_PATH, odd);
+    expect(mcpLauncherArgv(home)).toEqual(['node9']);
+  });
+
+  it('readyLauncherArgv reads the launcher and never writes it', () => {
+    expect(readyLauncherArgv(home)).toEqual(['node9']);
+    expect(fs.existsSync(path.join(home, '.node9'))).toBe(false);
+
+    const cli = path.join(home, 'cli.js');
+    fs.writeFileSync(cli, '');
+    ensureShims(home, process.execPath, cli);
+    expect(readyLauncherArgv(home)).toEqual([shimPath('node9', home)]);
+
+    // Not executable: an agent could not start it either.
+    fs.chmodSync(shimPath('node9', home), 0o644);
+    expect(readyLauncherArgv(home)).toEqual(['node9']);
+    fs.chmodSync(shimPath('node9', home), 0o755);
+
+    // Its node9 is gone: the bare name may still find an install on PATH.
+    ensureShims(home, process.execPath, path.join(home, 'gone.js'));
+    expect(readyLauncherArgv(home)).toEqual(['node9']);
   });
 });

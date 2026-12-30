@@ -1,11 +1,11 @@
 // Builtin shield registry + pure validators.
 //
-// The 11 JSON files in builtin/ are the canonical source. We import them
+// The JSON files in builtin/ are the canonical source. We import them
 // statically so the engine ships them as code: no fs.readdir at runtime,
 // works the same in CJS/ESM bundles, and the host repo doesn't need to
 // know where the JSONs live on disk.
 
-import safeRegex from 'safe-regex2';
+import { validateRegex } from '../utils/regex';
 import type { SmartRule } from '../types';
 
 import aws from './builtin/aws.json';
@@ -21,6 +21,10 @@ import mongodb from './builtin/mongodb.json';
 import postgres from './builtin/postgres.json';
 import projectJail from './builtin/project-jail.json';
 import redis from './builtin/redis.json';
+// finance.json, identity.json and publishing.json are action templates, not
+// shields: apps.ts builds the app shields and the general action checks from
+// them (node9Firewall#390).
+import { APP_SHIELDS, ACTION_TEMPLATES, GENERAL_ACTION_RULES } from './apps';
 
 export interface ShieldDefinition {
   name: string;
@@ -90,7 +94,7 @@ export function validateOverrides(raw: unknown): {
 }
 
 /**
- * The 11 shields shipped with node9. User shields installed at
+ * The shields shipped with node9. User shields installed at
  * ~/.node9/shields/*.json are merged on top of these by the host.
  */
 export const BUILTIN_SHIELDS: Record<string, ShieldDefinition> = {
@@ -104,6 +108,9 @@ export const BUILTIN_SHIELDS: Record<string, ShieldDefinition> = {
   [(postgres as ShieldDefinition).name]: postgres as ShieldDefinition,
   [(projectJail as ShieldDefinition).name]: projectJail as ShieldDefinition,
   [(redis as ShieldDefinition).name]: redis as ShieldDefinition,
+  // App shields generated from the action templates (node9Firewall#390): one
+  // per app, every door (MCP server, CLI, API, library), off by default.
+  ...Object.fromEntries(APP_SHIELDS.map((s) => [s.name, s as ShieldDefinition])),
 };
 
 // ── Builtin shield regex safety check (runs at module load) ──────────────
@@ -115,16 +122,30 @@ export const BUILTIN_SHIELDS: Record<string, ShieldDefinition> = {
 // dlp/index.ts. Catches a vulnerable pattern landing in a future
 // shield-JSON edit before any customer hits it.
 function assertBuiltinShieldRegexesAreSafe(): void {
-  for (const shield of Object.values(BUILTIN_SHIELDS)) {
+  // Every shipped rule set is held to the runtime's own validation (length
+  // cap, syntax, safe-regex2): a pattern it refuses compiles to null and reads
+  // as NO MATCH, so a rule that promises a block or a review would silently
+  // allow. Two project-jail rules were over the cap until fw#390 section 20;
+  // this check now fails the build instead.
+  const sets: { name: string; smartRules: readonly SmartRule[] }[] = [
+    ...Object.values(BUILTIN_SHIELDS).map((sh) => ({
+      name: sh.name,
+      smartRules: sh.smartRules,
+    })),
+    ...Object.entries(ACTION_TEMPLATES).map(([name, smartRules]) => ({ name, smartRules })),
+    { name: 'general-action-checks', smartRules: GENERAL_ACTION_RULES },
+  ];
+  for (const shield of sets) {
     for (const rule of shield.smartRules) {
       const conditions = rule.conditions ?? [];
       for (const cond of conditions) {
         if (cond.op !== 'matches' && cond.op !== 'notMatches') continue;
         const pattern = cond.value;
         if (!pattern) continue;
-        if (!safeRegex(pattern)) {
+        const problem = validateRegex(pattern, cond.flags ?? '');
+        if (problem) {
           throw new Error(
-            `[node9 engine] Shield '${shield.name}' rule '${rule.name ?? rule.tool}' has unsafe regex: ${pattern}`
+            `[node9 engine] Shield '${shield.name}' rule '${rule.name ?? rule.tool}' has a regex the runtime refuses (${problem}): ${pattern}`
           );
         }
       }

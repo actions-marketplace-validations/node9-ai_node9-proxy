@@ -1,7 +1,7 @@
 // src/cli/render/ink/panels/DecoyPanel.tsx
 //
 // Tripped decoy credentials, rendered FIRST inside the Critical band,
-// above CREDENTIAL LEAKS. A decoy has no false-positive class: it is a
+// above SECRETS IN AGENT HISTORY. A decoy has no false-positive class: it is a
 // value node9 planted itself, so its appearance is proof that something
 // read the file. That outranks any number of pattern matches.
 //
@@ -59,13 +59,13 @@ export function DecoyPanel({ summary, width, now = new Date() }: Props): React.R
             <Box width={5}>
               <Text dimColor>{relativeDate(c.timestamp, now).padStart(4)}</Text>
             </Box>
-            <Box width={16}>
+            <Box width={16} paddingRight={1}>
               <Text color="red" bold wrap="truncate-end">
                 {c.kind}
                 {c.retired ? ' (retired)' : ''}
               </Text>
             </Box>
-            <Box width={15}>
+            <Box width={15} paddingRight={1}>
               <Text dimColor wrap="truncate-end">{`[${c.toolName}]`}</Text>
             </Box>
             <Text dimColor wrap="truncate-end">

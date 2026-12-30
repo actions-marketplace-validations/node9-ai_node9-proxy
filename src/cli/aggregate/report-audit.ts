@@ -64,6 +64,13 @@ export interface AuditEntry {
   /** Agent session id — scoped pairing key alongside argsHash so two
    *  unrelated sessions running the same exact command don't collide. */
   sessionId?: string;
+  /** Who decided an approval (src/auth/decision-record.ts): person, timer,
+   *  cloud, policy or abandoned. Rows written before the field have none. */
+  decidedBy?: string;
+  channel?: string;
+  /** The daemon card the approval was decided on. The hook and the daemon
+   *  both write a row for it; the report counts the hook's. */
+  cardId?: string;
 }
 
 interface JournalEntry {
@@ -359,8 +366,8 @@ function isDlp(checkedBy: string | undefined): boolean {
  *  (LiteLLM-backed) — the *same* source the upload path (`costSync`) uses, so
  *  local and cloud no longer carry independent price tables that drift. This
  *  used to be a hardcoded table that did exactly that: `claude-opus-4` read
- *  $15/M locally vs the authoritative $5/M upstream (a silent 3× gap on every
- *  opus-4 session, hidden behind the reconcile net's magnitude band).
+ *  $15/M locally and $5/M upstream (a silent 3× gap on every opus-4 session,
+ *  hidden behind the reconcile net's magnitude band).
  *
  *  Caveat: `pricingFor` resolves against the in-memory LiteLLM cache when it's
  *  been primed (`ensurePricingLoaded`), else the bundled snapshot. The upload
@@ -941,7 +948,11 @@ function dimensionOfBlock(
   if (
     checkedBy === 'loop-detected' ||
     checkedBy === 'mcp-pin-mismatch' ||
-    checkedBy.startsWith('injection')
+    checkedBy.startsWith('injection') ||
+    // fw#318: a send held after the session read outside content, and the
+    // read rows themselves. Mirrors node9Firewall canon-taxonomy.ts.
+    ruleName.startsWith('exposure') ||
+    checkedBy.startsWith('exposure')
   )
     return 'detection';
   if (checkedBy === 'app-permission-block' || ruleName.startsWith('app-permission:')) return 'apps';
@@ -1082,6 +1093,7 @@ export function aggregateReportFromAudit(
   let hardBlocked = 0; // auto-blocked by smart rule or persistent-deny
   let dlpBlocked = 0; // actual DLP blocks (not observe-mode)
   let observeDlp = 0; // observe-mode: DLP would-block but action was allowed
+  let memoryRedirects = 0; // memory writes handed back to the agent (fw#536)
   let loopHits = 0;
   let testPasses = 0;
   let testFails = 0;
@@ -1114,7 +1126,15 @@ export function aggregateReportFromAudit(
   let dimPinMismatch = 0;
   let dimInjectionBlocked = 0;
 
+  // A card decided on the daemon has two rows, the hook's and the daemon's:
+  // count it once, from the hook's (approval-card design). A daemon row with
+  // no hook row (a card of the Python SDK) still counts.
+  const hookCardIds = new Set(
+    entries.filter((e) => e.source !== 'daemon' && e.cardId).map((e) => e.cardId!)
+  );
+
   for (const e of entries) {
+    if (e.source === 'daemon' && e.cardId && hookCardIds.has(e.cardId)) continue;
     // Skip intermediate `smart-rule-block-override` rows that were
     // resolved by a later daemon allow. The user-approval row carries
     // the authoritative outcome — counting both inflates buckets and
@@ -1123,7 +1143,10 @@ export function aggregateReportFromAudit(
 
     const view = viewOf(e);
     const dateKey = e.ts.slice(0, 10);
-    const userInteracted = e.source === 'daemon';
+    // Who decided, from the decision record when the row has one: only a
+    // person is a user decision (a daemon row used to count as one even when
+    // its timer or a rule decided).
+    const userInteracted = e.decidedBy ? e.decidedBy === 'person' : e.source === 'daemon';
 
     // Shadow mode is neither an approval nor a refusal: node9 flagged the
     // action and it ran anyway. It gets its own counter and is kept out of
@@ -1134,11 +1157,13 @@ export function aggregateReportFromAudit(
       // A finding or an MCP-discovery event — not a verdict. These carry
       // source='daemon', so the branch below would have scored all 5 of them
       // as the USER denying an action they never saw.
+      if (e.checkedBy === 'memory-redirect') memoryRedirects++;
     } else if (userInteracted) {
       if (view.ran) userApproved++;
       else userDenied++;
     } else if (view.blocked) {
-      if (e.checkedBy === 'timeout') timedOut++;
+      if (e.checkedBy === 'timeout' || e.decidedBy === 'timer' || e.decidedBy === 'abandoned')
+        timedOut++;
       else if (isDlp(e.checkedBy)) dlpBlocked++;
       // A native-OS popup deny — the user clicked Block. Same intent
       // as a SaaS-approver deny (source=daemon), just a different
@@ -1246,6 +1271,8 @@ export function aggregateReportFromAudit(
     hardBlocked,
     dlpBlocked,
     observeDlp,
+    // Only when there are some: a report with none is unchanged.
+    ...(memoryRedirects > 0 && { memoryRedirects }),
     loopHits,
     testPasses,
     testFails,

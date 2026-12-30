@@ -4,7 +4,13 @@
 
 import { describe, it, expect } from 'vitest';
 import safeRegex from 'safe-regex2';
-import { toolRule, pathRules, pathMatchesFragment, buildShield } from '../shields/build';
+import {
+  toolRule,
+  pathRules,
+  pathMatchesFragment,
+  buildShield,
+  withAccessReading,
+} from '../shields/build';
 import { validateShieldDefinition, validateRegex } from '@node9/policy-engine';
 
 describe('toolRule', () => {
@@ -56,6 +62,45 @@ describe('pathRules', () => {
     expect(re.test('cat ~/.gmail-mcp')).toBe(true); // the dir itself
     expect(re.test('cat ~/.gmail-mcphost/x')).toBe(false); // not a prefix match
     expect(re.test('echo gmailmcp')).toBe(false);
+  });
+
+  it('the bash rule reads the command as a file access (fw#385); the file-tool rules do not', () => {
+    const rules = pathRules('/usr', 'block');
+    expect(rules.find((r) => r.tool === 'bash')!.conditions[0].reading).toBe('access');
+    for (const r of rules.filter((x) => x.tool === '*')) {
+      expect(r.conditions[0].reading).toBeUndefined();
+    }
+  });
+
+  // node9Firewall#392: `/bin` as a jail used to match `./bin`, `src/bin/x`
+  // and the word `bin` in prose, because the fragment matched the segment at
+  // any boundary. An absolute, non-home jail anchors to an absolute
+  // occurrence; a home jail keeps the tail match (`~/.aws` and
+  // `/home/u/.aws` are the same jail).
+  it('an absolute jail matches only an absolute occurrence (#392)', () => {
+    const [bash] = pathRules('/bin', 'block');
+    const re = new RegExp(bash.conditions[0].value!);
+    expect(re.test('cat /bin/x')).toBe(true);
+    expect(re.test('ls /bin')).toBe(true);
+    expect(re.test('cat "/bin/x"')).toBe(true);
+    expect(re.test('X=/bin/x; cat $X')).toBe(true);
+    expect(re.test('ls ./bin')).toBe(false);
+    expect(re.test('cat src/bin/run')).toBe(false);
+    expect(re.test('echo the bin folder')).toBe(false);
+    expect(re.test('cat /binary/x')).toBe(false);
+    expect(re.test('cat /usr/bin/x')).toBe(false); // /usr/bin is not /bin
+    const [etc] = pathRules('/etc', 'block');
+    const re2 = new RegExp(etc.conditions[0].value!);
+    expect(re2.test('cat /etc/os-release')).toBe(true);
+    expect(re2.test('cat project/etc/config.yml')).toBe(false);
+  });
+
+  it('a home jail still matches both spellings and a relative mention does not (#392)', () => {
+    expect(pathMatchesFragment('/home/u/.aws/credentials', '~/.aws')).toBe(true);
+    expect(pathMatchesFragment('cat ~/.aws/credentials', '/home/u/.aws')).toBe(true);
+    expect(pathMatchesFragment('/opt/data/x', '/opt/data')).toBe(true);
+    expect(pathMatchesFragment('src/opt/data/x', '/opt/data')).toBe(false);
+    expect(pathMatchesFragment('./bin', '/bin')).toBe(false);
   });
 
   it('handles a multi-segment path', () => {
@@ -203,5 +248,42 @@ describe('pathToRegexFragment — Windows shapes must survive the engine', () =>
         expect(pathMatchesFragment(monster + '\\x.txt', monster)).toBe(false);
       }
     }
+  });
+});
+
+describe('withAccessReading (a shield file written before fw#385)', () => {
+  const legacy = () => {
+    const def = buildShield({ name: 'user-jail', blockPaths: ['/usr'], blockTools: ['rm_rf'] });
+    for (const r of def.smartRules) for (const c of r.conditions) delete c.reading;
+    return def;
+  };
+
+  it("gives the jail's bash path rule the access reading", () => {
+    const up = withAccessReading(legacy());
+    const bash = up.smartRules.find((r) => r.name === 'block-path-usr-bash')!;
+    expect(bash.conditions[0].reading).toBe('access');
+  });
+
+  it('leaves every other rule as written', () => {
+    const up = withAccessReading(legacy());
+    for (const r of up.smartRules.filter((x) => x.name !== 'block-path-usr-bash')) {
+      for (const c of r.conditions) expect(c.reading).toBeUndefined();
+    }
+  });
+
+  it('leaves a hand-written rule with a path-like name but another shape', () => {
+    const def = legacy();
+    def.smartRules.push({
+      name: 'review-path-notes-bash',
+      tool: 'bash',
+      conditions: [
+        { field: 'command', op: 'matches', value: 'notes' },
+        { field: 'command', op: 'matches', value: 'cat' },
+      ],
+      verdict: 'review',
+    });
+    const up = withAccessReading(def);
+    const r = up.smartRules.find((x) => x.name === 'review-path-notes-bash')!;
+    expect(r.conditions.every((c) => c.reading === undefined)).toBe(true);
   });
 });

@@ -29,11 +29,13 @@ export async function checkPrivilege(ctx: CheckContext): Promise<Finding[]> {
       detail: [],
       owner: 'node9',
       fix: 'node9 can block privileged commands (sudo, system-path writes) in-path.',
+      withoutNode9: { fix: 'Start the agent as a normal user, not as root.' },
     });
   }
 
   const verdict = await evaluatePolicy('Bash', { command: SUDO_PROBE }, ctx.agent, ctx.cwd);
-  if (verdict.decision !== 'block') {
+  // block OR review = gated (the coverage probe below says the same); only allow is ungated.
+  if (verdict.decision === 'allow') {
     findings.push({
       category: 'Privilege',
       severity: isRoot ? 'high' : 'medium',
@@ -46,6 +48,7 @@ export async function checkPrivilege(ctx: CheckContext): Promise<Finding[]> {
       fix: 'node9 can gate sudo / privilege-escalation in-path.',
       // Coverage probes the real policy: block OR review = gated (covered).
       owner: 'node9',
+      needsGuard: true,
       coverageProbe: { kind: 'command', command: SUDO_PROBE },
     });
   }

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { canonicalToolInput, canonicalToolName } from './utils/hook-payload';
 import { Command } from 'commander';
 import {
   authorizeHeadless,
@@ -12,6 +13,7 @@ import {
 import {
   setupClaude,
   setupGemini,
+  runSetupCommand,
   setupAntigravity,
   setupCopilot,
   setupCursor,
@@ -27,6 +29,13 @@ import { getAgentWiring } from './agent-wiring';
 import { writeCredentialsAndConfig } from './credentials';
 import { stopDaemon } from './daemon/index';
 import chalk from 'chalk';
+import {
+  isScriptInstall,
+  removalCommand,
+  removeDirWithRunningNode,
+  removeScriptInstall,
+} from './install-method';
+import { liveNode9Install, wrapperOf } from './node9-install';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -35,18 +44,32 @@ import { parseDuration } from './utils/duration';
 import { runProxy } from './proxy';
 import { autoStartDaemonAndWait } from './cli/daemon-starter';
 import { onboardMachine, renderOnboardOutcome } from './onboarding';
-import { runDeviceLogin } from './auth/device-login';
+import { loginViaBrowser } from './auth/browser-login';
 import { registerLogoutCommand, revokeSelf } from './cli/commands/logout';
 import { openBrowser } from './utils/open-browser';
-import { registerCheckCommand } from './cli/commands/check';
+import {
+  buildExplainJson,
+  buildExplainJsonError,
+  displaySafe,
+  inputPreview,
+  toSafeJson,
+} from './cli/render/explain-display';
+import type { ExplainResult } from './policy';
+import { failCurrentCheck, registerCheckCommand } from './cli/commands/check';
 import { registerLogCommand } from './cli/commands/log';
-import { registerShieldCommand, registerConfigShowCommand } from './cli/commands/shield';
+import { registerShieldCommand } from './cli/commands/shield';
+import { registerAppsCommand } from './cli/commands/apps';
+import { registerConfigCommand } from './cli/commands/config-cmd';
+import { autoMigrateLocalConfig } from './config/migrate';
 import { registerDoctorCommand } from './cli/commands/doctor';
 import { registerAuditCommand } from './cli/commands/audit';
 import { registerReportCommand } from './cli/commands/report';
 import { registerDaemonCommand } from './cli/commands/daemon-cmd';
 import { registerStatusCommand } from './cli/commands/status';
 import { registerInitCommand } from './cli/commands/init';
+import { registerTelemetryCommand } from './cli/commands/telemetry';
+import { existingInstall, personAtTerminal, showTelemetryNoticeToPerson } from './telemetry-switch';
+import { showLocalPolicyOffNotice } from './local-policy-notice';
 import { registerHealCommand } from './cli/commands/heal';
 import { registerConnectCommand } from './cli/commands/connect';
 import { registerUndoCommand } from './cli/commands/undo';
@@ -57,9 +80,11 @@ import { registerMcpPinCommand } from './cli/commands/mcp-pin';
 import { registerSyncCommand } from './cli/commands/sync';
 import { registerAgentsCommand } from './cli/commands/agents';
 import { registerScanCommand } from './cli/commands/scan';
+import { registerForecastCasesCommand } from './cli/commands/forecast-cases';
 import { registerPostureCommand } from './cli/commands/posture';
 import { registerScanRepoCommand } from './cli/commands/scan-repo';
 import { registerEgressCommand } from './cli/commands/egress';
+import { registerChecksCommand } from './cli/commands/checks';
 import { registerJailCommand } from './cli/commands/jail';
 import { registerCanaryCommand } from './cli/commands/canary';
 import { removeKind } from './canary/plant';
@@ -68,6 +93,8 @@ import { uninstallDaemonService } from './daemon/index';
 import { registerSandboxCommand } from './cli/commands/sandbox';
 import { registerSessionsCommand } from './cli/commands/sessions';
 import { registerSessionTaintCommand } from './cli/commands/session-taint';
+import { registerSessionExposureCommand } from './cli/commands/session-exposure';
+import { registerPackageIndexCommand } from './cli/commands/package-index';
 import { registerSkillPinCommand } from './cli/commands/skill-pin';
 import { registerDecisionsCommand } from './cli/commands/decisions';
 import { registerDlpCommand } from './cli/commands/dlp';
@@ -131,19 +158,25 @@ program
           process.exitCode = 1;
           return;
         }
-        const res = await runDeviceLogin({
+        // Before the login writes credentials: a fresh machine sees the usage
+        // notice here, as it would in the wizard (fw#503).
+        const { startLoginTelemetry } = await import('./cli/first-run.js');
+        const telemetrySent = startLoginTelemetry();
+        const result = await loginViaBrowser({
           apiUrl: options.apiUrl,
           noBrowser: options.browser === false,
           cliVersion: version,
         });
-        if (!res.ok) {
-          console.error(chalk.red(`✗ ${safeMessage(res.reason)}`));
+        await telemetrySent;
+        if (result.kind === 'failed' || result.kind === 'cancelled') {
+          console.error(chalk.red(`✗ ${safeMessage(result.reason)}`));
           process.exitCode = 1;
-          return;
+        } else {
+          console.log(
+            renderOnboardOutcome(result.outcome, { workspaceName: result.workspaceName })
+          );
+          if (result.kind === 'partial') process.exitCode = 1;
         }
-        const outcome = await onboardMachine(res.apiKey);
-        console.log(renderOnboardOutcome(outcome, { workspaceName: res.workspaceName }));
-        if (!outcome.ok) process.exitCode = 1;
         return;
       }
       await runKeyLogin(apiKey, options);
@@ -200,6 +233,30 @@ program
     console.log('');
   });
 
+/**
+ * `node9 addto <target>` and `node9 setup <target>`: the one agent (or the HUD
+ * line) to set up. false: no such target. A config file that could not be read
+ * stops the setup, said in one line with exit code 1 (runSetupCommand).
+ */
+async function setupTarget(target: string): Promise<boolean> {
+  const targets: Record<string, () => Promise<void> | void> = {
+    gemini: setupGemini,
+    antigravity: setupAntigravity,
+    agy: setupAntigravity,
+    copilot: setupCopilot,
+    claude: setupClaude,
+    cursor: setupCursor,
+    codex: setupCodex,
+    windsurf: setupWindsurf,
+    vscode: setupVSCode,
+    hermes: setupHermes,
+    hud: setupHud,
+  };
+  if (!Object.hasOwn(targets, target)) return false;
+  await runSetupCommand(targets[target]);
+  return true;
+}
+
 // 2. ADDTO
 program
   .command('addto', { hidden: true })
@@ -213,16 +270,7 @@ program
     'The agent to protect: claude | antigravity | copilot | gemini | cursor | codex | windsurf | vscode | hud'
   )
   .action(async (target: string) => {
-    if (target === 'gemini') return await setupGemini();
-    if (target === 'antigravity' || target === 'agy') return await setupAntigravity();
-    if (target === 'copilot') return await setupCopilot();
-    if (target === 'claude') return await setupClaude();
-    if (target === 'cursor') return await setupCursor();
-    if (target === 'codex') return await setupCodex();
-    if (target === 'windsurf') return await setupWindsurf();
-    if (target === 'vscode') return await setupVSCode();
-    if (target === 'hermes') return setupHermes();
-    if (target === 'hud') return setupHud();
+    if (await setupTarget(target)) return;
     console.error(
       chalk.red(
         `Unknown target: "${target}". Supported: claude, antigravity, copilot, gemini, cursor, codex, windsurf, vscode, hermes, hud`
@@ -233,8 +281,8 @@ program
 
 // 2b. SETUP (alias for addto)
 program
-  .command('setup', { hidden: true })
-  .description('Alias for "addto" — integrate Node9 with an AI agent')
+  .command('setup')
+  .description('Set up dashboard or local protection; optionally configure a specific agent')
   .addHelpText(
     'after',
     '\n  Supported targets:  claude  antigravity  copilot  gemini  cursor  codex  windsurf  vscode  hud'
@@ -245,35 +293,11 @@ program
   )
   .action(async (target?: string) => {
     if (!target) {
-      console.log(chalk.cyan('\n🛡️  Node9 Setup — integrate with your AI agent\n'));
-      console.log('  Usage:  ' + chalk.white('node9 setup <target>') + '\n');
-      console.log('  Targets:');
-      console.log('    ' + chalk.green('claude') + '    — Claude Code (hook mode)');
-      console.log('    ' + chalk.green('gemini') + '    — Gemini CLI (hook mode)');
-      console.log('    ' + chalk.green('antigravity') + ' — Antigravity / agy (hook mode)');
-      console.log('    ' + chalk.green('copilot') + '   — GitHub Copilot CLI (hook mode)');
-      console.log('    ' + chalk.green('cursor') + '    — Cursor (MCP proxy)');
-      console.log('    ' + chalk.green('codex') + '     — OpenAI Codex CLI (MCP proxy)');
-      console.log('    ' + chalk.green('windsurf') + '  — Windsurf (MCP proxy)');
-      console.log('    ' + chalk.green('vscode') + '    — VSCode / Copilot (MCP proxy)');
-      console.log('    ' + chalk.green('hermes') + '    — Hermes Agent (hook mode)');
-      process.stdout.write(
-        '    ' + chalk.green('hud') + '       — Claude Code security statusline\n'
-      );
-      console.log('');
+      const { runSetupWizard } = await import('./cli/first-run.js');
+      await runSetupWizard({ version });
       return;
     }
-    const t = target.toLowerCase();
-    if (t === 'gemini') return await setupGemini();
-    if (t === 'antigravity' || t === 'agy') return await setupAntigravity();
-    if (t === 'copilot') return await setupCopilot();
-    if (t === 'claude') return await setupClaude();
-    if (t === 'cursor') return await setupCursor();
-    if (t === 'codex') return await setupCodex();
-    if (t === 'windsurf') return await setupWindsurf();
-    if (t === 'vscode') return await setupVSCode();
-    if (t === 'hermes') return setupHermes();
-    if (t === 'hud') return setupHud();
+    if (await setupTarget(target.toLowerCase())) return;
     console.error(
       chalk.red(
         `Unknown target: "${target}". Supported: claude, antigravity, copilot, gemini, cursor, codex, windsurf, vscode, hermes, hud`
@@ -329,6 +353,10 @@ program
   .option('--purge', 'Also delete ~/.node9/ directory (config, audit log, credentials)')
   .action(async (options: { purge?: boolean }) => {
     console.log(chalk.cyan('\n🛡️  Node9 Uninstall\n'));
+    const scriptInstall = isScriptInstall();
+    // True once the purge below has taken care of ~/.node9 (and with it the
+    // runtime of a script install).
+    let node9DirHandled = false;
 
     // 0. Cloud disconnect — FIRST, while the key still exists locally
     //    (--purge deletes credentials below; a machine that uninstalls without
@@ -500,7 +528,17 @@ program
           message: `Permanently delete ${node9Dir} (config, audit log, credentials${alsoSnapshots})?`,
           default: false,
         });
-        if (confirmed) {
+        if (confirmed && scriptInstall && process.platform === 'win32') {
+          // The node.exe running this command lives in ~/.node9/runtime and
+          // cannot be deleted while it runs: the whole folder goes after exit.
+          const r = removeDirWithRunningNode(node9Dir);
+          console.log(
+            r === 'scheduled'
+              ? chalk.green(`\n  ✅ ~/.node9/ will be deleted when this command exits`)
+              : chalk.red('\n  ⚠️  ~/.node9/ could not be deleted — remove it manually.')
+          );
+          node9DirHandled = true;
+        } else if (confirmed) {
           fs.rmSync(node9Dir, { recursive: true });
           // Verify deletion succeeded — force:true would swallow errors and
           // print a false success if a file was locked or permission-denied.
@@ -537,7 +575,31 @@ program
       console.error(chalk.red('\n  ⚠️  Some hooks could not be removed — see errors above.'));
       process.exit(1);
     }
-    console.log(chalk.green.bold('\n🛡️  Node9 removed. Run: npm uninstall -g node9-ai'));
+    if (scriptInstall) {
+      // Installed by the one-line installer: remove the program too.
+      for (const w of removeScriptInstall({ node9DirGone: node9DirHandled })) {
+        console.error(chalk.yellow(`  ⚠️  ${w}`));
+      }
+      console.log(chalk.green.bold('\n🛡️  Node9 removed.'));
+    } else {
+      // The hooks are out; the program is removed by whatever installed it.
+      const started = process.argv[1];
+      let startedReal = started;
+      try {
+        if (started) startedReal = fs.realpathSync(started);
+      } catch {
+        /* a path that is gone is read as written */
+      }
+      const packageRoot = liveNode9Install().packageRoot;
+      const removal = removalCommand([
+        packageRoot,
+        startedReal,
+        packageRoot ? wrapperOf(packageRoot) : null,
+      ]);
+      console.log(
+        chalk.green.bold(removal ? `\n🛡️  Node9 removed. Run: ${removal}` : '\n🛡️  Node9 removed.')
+      );
+    }
     console.log(chalk.gray('   Restart any open AI agent sessions for changes to take effect.\n'));
   });
 
@@ -552,7 +614,19 @@ program
   )
   .argument('<tool>', 'Tool name (e.g. bash, str_replace_based_edit_tool, execute_query)')
   .argument('[args]', 'Tool arguments as JSON, or a plain command string for shell tools')
-  .action(async (tool: string, argsRaw?: string) => {
+  .option(
+    '--json',
+    'Machine-readable output (one JSON document; no "decision" field means failure)'
+  )
+  .action(async (tool: string, argsRaw: string | undefined, opts: { json?: boolean }) => {
+    // Every user-derived string goes through displaySafe() (redacted, one
+    // visible line) before it is printed, so the input cannot forge a
+    // Decision line or leak a secret into a log of this output.
+    const failJson = (message: string): never => {
+      console.log(toSafeJson(buildExplainJsonError(message)));
+      process.exit(1);
+    };
+
     let args: unknown = {};
     if (argsRaw) {
       const trimmed = argsRaw.trim();
@@ -560,7 +634,8 @@ program
         try {
           args = JSON.parse(trimmed);
         } catch {
-          console.error(chalk.red(`\n❌ Invalid JSON: ${trimmed}\n`));
+          if (opts.json) failJson('Invalid JSON in [args]');
+          console.error(chalk.red(`\n❌ Invalid JSON: ${displaySafe(trimmed)}\n`));
           process.exit(1);
         }
       } else {
@@ -569,15 +644,30 @@ program
       }
     }
 
-    const result = await explainPolicy(tool, args);
+    let result: ExplainResult;
+    try {
+      // The names and fields an agent's hook would send, translated the way
+      // `node9 check` translates them, so explain gives the hook's verdict.
+      result = await explainPolicy(
+        canonicalToolName(tool, canonicalToolInput(tool, args)),
+        canonicalToolInput(tool, args)
+      );
+    } catch (err) {
+      if (opts.json) failJson(`explain failed: ${displaySafe(String(err))}`);
+      throw err;
+    }
+
+    if (opts.json) {
+      console.log(toSafeJson(buildExplainJson(result, argsRaw)));
+      return;
+    }
 
     console.log('');
     console.log(chalk.cyan.bold('🛡️  Node9 Explain'));
     console.log('');
-    console.log(`   ${chalk.bold('Tool:')}    ${chalk.white(result.tool)}`);
+    console.log(`   ${chalk.bold('Tool:')}    ${chalk.white(displaySafe(result.tool))}`);
     if (argsRaw) {
-      const preview = argsRaw.length > 80 ? argsRaw.slice(0, 77) + '…' : argsRaw;
-      console.log(`   ${chalk.bold('Input:')}   ${chalk.gray(preview)}`);
+      console.log(`   ${chalk.bold('Input:')}   ${chalk.gray(inputPreview(argsRaw))}`);
     }
 
     // ── Waterfall ────────────────────────────────────────────────────────────
@@ -585,16 +675,19 @@ program
     console.log(chalk.bold('Config Sources (Waterfall):'));
     for (const tier of result.waterfall) {
       const num = chalk.gray(`  ${tier.tier}.`);
-      const label = tier.label.padEnd(16);
+      // path comes from the cwd and note can carry NODE9_MODE: both are
+      // outside input, sanitized like the rest of the trace.
+      const label = displaySafe(tier.label).padEnd(16);
+      const tierNote = tier.note === undefined ? undefined : displaySafe(tier.note);
       let statusStr: string;
       if (tier.tier === 1) {
-        statusStr = chalk.gray(tier.note ?? '');
+        statusStr = chalk.gray(tierNote ?? '');
       } else if (tier.status === 'active') {
-        const loc = tier.path ? chalk.gray(tier.path) : '';
-        const note = tier.note ? chalk.gray(`(${tier.note})`) : '';
+        const loc = tier.path ? chalk.gray(displaySafe(tier.path)) : '';
+        const note = tierNote ? chalk.gray(`(${tierNote})`) : '';
         statusStr = chalk.green('✓ active') + (loc ? '  ' + loc : '') + (note ? '  ' + note : '');
       } else {
-        statusStr = chalk.gray('○ ' + (tier.note ?? 'not found'));
+        statusStr = chalk.gray('○ ' + (tierNote ?? 'not found'));
       }
       console.log(`${num} ${chalk.white(label)} ${statusStr}`);
     }
@@ -611,9 +704,10 @@ program
       else if (step.outcome === 'skip') icon = chalk.gray('  ─ ');
       else icon = chalk.gray('  ○ ');
 
-      const name = step.name.padEnd(18);
+      const name = displaySafe(step.name).padEnd(18);
       const nameStr = isFinal ? chalk.white.bold(name) : chalk.white(name);
-      const detail = isFinal ? chalk.white(step.detail) : chalk.gray(step.detail);
+      const safeDetail = displaySafe(step.detail);
+      const detail = isFinal ? chalk.white(safeDetail) : chalk.gray(safeDetail);
       const arrow = isFinal ? chalk.yellow('  ← STOP') : '';
       console.log(`${icon} ${nameStr} ${detail}${arrow}`);
     }
@@ -627,14 +721,14 @@ program
         chalk.red.bold('  Decision: 🛑 BLOCK') + chalk.gray('  — this action is blocked')
       );
       if (result.blockedByLabel) {
-        console.log(chalk.gray(`  Reason:   ${result.blockedByLabel}`));
+        console.log(chalk.gray(`  Reason:   ${displaySafe(result.blockedByLabel)}`));
       }
     } else {
       console.log(
         chalk.red.bold('  Decision: 🔴 REVIEW') + chalk.gray('  — human approval required')
       );
       if (result.blockedByLabel) {
-        console.log(chalk.gray(`  Reason:   ${result.blockedByLabel}`));
+        console.log(chalk.gray(`  Reason:   ${displaySafe(result.blockedByLabel)}`));
       }
     }
     console.log('');
@@ -642,8 +736,16 @@ program
 
 // 3. INIT
 registerInitCommand(program);
+registerTelemetryCommand(program);
 registerHealCommand(program);
 registerConnectCommand(program);
+program
+  .command('postinstall', { hidden: true })
+  .description('Last step of the node9 installer: point hooks and service here, then set up')
+  .action(async () => {
+    const { postinstallAction } = await import('./cli/commands/postinstall.js');
+    await postinstallAction(version);
+  });
 registerLogoutCommand(program);
 
 // 4. AUDIT
@@ -732,7 +834,8 @@ Outputs up to 3 lines to stdout, then exits:
   Line 3 — Environment counts (shown when non-zero):
     2 CLAUDE.md | 5 rules | 4 MCPs | 3 hooks
     Counts CLAUDE.md files, rules/, MCP servers, and hook entries across user + project scope.
-    Disable with: { "settings": { "hud": { "showEnvironmentCounts": false } } } in node9.config.json
+    Disable with: { "device": { "hud": { "showEnvironmentCounts": false } } } in a v2
+    config file ("version": "2"), or under "settings" in a legacy one.
 
 Claude Code spawns this command every ~300ms and writes a JSON payload to stdin.
 Run "node9 addto claude" to register it as the statusLine.`
@@ -847,7 +950,10 @@ program
       ) {
         console.error(chalk.cyan('\n🛡️  Node9: Starting approval daemon automatically...'));
         const daemonReady = await autoStartDaemonAndWait();
-        if (daemonReady) result = await authorizeHeadless('shell', { command: fullCommand });
+        if (daemonReady)
+          result = await authorizeHeadless('shell', { command: fullCommand }, undefined, {
+            rejudged: true,
+          });
       }
 
       // Fallback: inline Y/N prompt when no approval channel is available
@@ -869,7 +975,14 @@ program
       console.error(chalk.green('\n✅ Approved — running command...\n'));
       await runProxy(fullCommand);
     } else {
-      program.help();
+      const { readFirstRunEnv, shouldOfferFirstRun, runSetupWizard, unwiredAgentHint } =
+        await import('./cli/first-run.js');
+      if (process.argv.length === 2 && shouldOfferFirstRun(readFirstRunEnv())) {
+        await runSetupWizard({ version });
+      } else {
+        program.outputHelp();
+        if (process.stdin.isTTY && process.stdout.isTTY) console.log(unwiredAgentHint());
+      }
     }
   });
 
@@ -878,7 +991,8 @@ registerUndoCommand(program);
 
 // Shield management + config show
 registerShieldCommand(program);
-registerConfigShowCommand(program);
+registerAppsCommand(program);
+registerConfigCommand(program);
 
 // Trusted-host allowlist
 registerTrustCommand(program);
@@ -891,6 +1005,7 @@ registerAgentsCommand(program);
 
 // Retrospective scan
 registerScanCommand(program);
+registerForecastCasesCommand(program);
 
 // Security posture scorecard
 registerPostureCommand(program);
@@ -900,6 +1015,7 @@ registerScanRepoCommand(program);
 
 // Egress control (the posture remediation on-ramp)
 registerEgressCommand(program);
+registerChecksCommand(program);
 // Credential jail — user-extensible protected paths
 registerJailCommand(program);
 // Decoy credentials (canary)
@@ -909,6 +1025,8 @@ registerSandboxCommand(program, version);
 // Session history
 registerSessionsCommand(program);
 registerSessionTaintCommand(program);
+registerSessionExposureCommand(program);
+registerPackageIndexCommand(program);
 
 // Response DLP findings
 registerDlpCommand(program);
@@ -922,18 +1040,11 @@ registerBlastCommand(program);
 // cli.ts is always the process entry point, never imported as a library.
 if (process.argv[2] !== 'daemon') {
   process.on('unhandledRejection', (reason) => {
-    const isCheckHook = process.argv[2] === 'check';
-    if (isCheckHook) {
-      if (process.env.NODE9_DEBUG === '1' || getConfig().settings.enableHookLogDebug) {
-        const logPath = path.join(os.homedir(), '.node9', 'hook-debug.log');
-        const msg = reason instanceof Error ? reason.message : String(reason);
-        fs.appendFileSync(logPath, `[${new Date().toISOString()}] UNHANDLED: ${msg}\n`);
-      }
-      process.exit(0);
-    } else {
-      console.error('[Node9] Unhandled error:', reason);
-      process.exit(1);
-    }
+    // `check` records that the call was not checked and follows the machine's
+    // fail policy (node9Firewall#383), as the hook bundle does.
+    if (process.argv[2] === 'check') failCurrentCheck(reason);
+    console.error('[Node9] Unhandled error:', reason);
+    process.exit(1);
   });
 }
 
@@ -953,6 +1064,30 @@ const firstArg = process.argv[2];
 if (firstArg && firstArg !== '--' && !firstArg.startsWith('-') && !knownSubcommands.has(firstArg)) {
   process.argv.splice(2, 0, '--');
 }
+
+// The one-time move of ~/.node9/config.json to the v2 shape runs before any
+// command except the hooks: `check` and `log` run on every tool call, in
+// parallel, and must never write the config. The daemon runs it at start.
+program.hook('preAction', (_thisCommand, actionCommand) => {
+  const name = actionCommand.name();
+  if (name === 'check' || name === 'log') return;
+  // `node9 telemetry ping` is started by the hook (fw#503) and runs beside
+  // other hooks: the same rule applies.
+  if (name === 'ping' && actionCommand.parent?.name() === 'telemetry') return;
+  // An install that never recorded a usage-count choice is told once, when a
+  // person runs a command at a terminal (fw#503 B1). Not before `node9
+  // telemetry ...`: someone whose first command is `telemetry off` must not
+  // be turned on first.
+  // A new machine is left to the wizard, init and login, which show the
+  // first-run notice.
+  if (name !== 'telemetry' && actionCommand.parent?.name() !== 'telemetry') {
+    showTelemetryNoticeToPerson(personAtTerminal() && existingInstall());
+  }
+  // fw#550 phase 0: the workspace gained a member and the local rules went
+  // inert at the last sync. Said once, to a person, never from the hooks.
+  showLocalPolicyOffNotice(personAtTerminal(), () => getConfig().localPolicy?.ownRules ?? 0);
+  autoMigrateLocalConfig();
+});
 
 (async () => {
   await program.parseAsync();
